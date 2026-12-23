@@ -16,6 +16,7 @@ import {
   type OutputFormat,
 } from "mediabunny";
 import { api, directProviderFetch } from "./api";
+import { describeAiProviderHttpFailure } from "@edgeever/shared/ai-generation";
 import { SpeechProviderReachabilityError } from "./speech-transcription-error";
 import { prefersChineseContent } from "./bilingual-content-locale";
 
@@ -178,6 +179,7 @@ export async function transcribeMediaBlob(
     getSettings?: typeof api.getAiTranscriptionSettings;
     getCredential?: typeof api.getAiTranscriptionDirectCredential;
     providerFetch?: typeof fetch;
+    onProgress?: (completedSegments: number) => void;
   } = {},
 ): Promise<{ text: string }> {
   if (!(media instanceof Blob)) throw new TypeError("A media Blob or File is required.");
@@ -202,6 +204,7 @@ export async function transcribeMediaBlob(
     extractAudioParts(media.size, readRange, signal),
     transport.providerFetch ?? directProviderFetch,
     signal,
+    transport.onProgress,
   );
   return { text };
 }
@@ -237,7 +240,10 @@ export async function transcribePreparedAudioParts(
         typeof window !== "undefined" && window.edgeeverDesktop?.isAvailable ? "desktop" : "browser",
       );
     }
-    if (!response.ok) throw new Error(`The speech provider returned HTTP ${response.status}.`);
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new Error(describeAiProviderHttpFailure(response.status, body));
+    }
     const result = await response.json().catch(() => null) as { text?: unknown } | null;
     const text = typeof result?.text === "string" ? result.text.trim() : "";
     if (!text) throw new Error("The speech provider returned no transcript.");

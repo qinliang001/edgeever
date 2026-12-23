@@ -1,3 +1,4 @@
+import type { SidebarSettingsProps } from "@/components/settings/SidebarSettingsItem";
 import {
   AudioLines,
   BookOpenText,
@@ -32,7 +33,10 @@ import { cn } from "@/lib/utils";
 import type { NoteImportController } from "@/lib/note-import/controller";
 import { AuthorXSettingsLink } from "./settings/AuthorXSettingsLink";
 import { FeedbackLink } from "./settings/FeedbackLink";
+import { GitHubStarSettingsLink } from "./settings/GitHubStarSettingsLink";
+import type { StartupNotebookSettingsProps } from "./settings/StartupNotebookSettingsItem";
 import { PreferenceCard } from "./settings/PreferenceCard";
+import { SponsorSettingsLink } from "./settings/SponsorSettingsLink";
 import { ThemeToggle } from "./ThemeToggle";
 import type { AuthUser } from "@edgeever/shared";
 import { contentEnterMotion } from "@/lib/motion";
@@ -67,9 +71,11 @@ const subscribeViewport = (callback: () => void) => {
 };
 
 interface SettingsPaneProps {
+  startupNotebook: StartupNotebookSettingsProps;
   onClose: () => void;
   onOpenTemplates: () => void;
   onOpenAiPrompts: () => void;
+  sidebarSettings: SidebarSettingsProps;
   imageCompressionEnabled: boolean;
   onImageCompressionChange: (enabled: boolean) => void;
   shortcutSettings: ShortcutSettings;
@@ -87,6 +93,7 @@ interface SettingsPaneProps {
   defaultImportNotebookId: string | null;
   onOpenExecutionCenter: () => void;
   onOpenMemo: (memoId: string, notebookId: string) => void;
+  onOpenNotebook?: (notebookId: string) => void;
 }
 
 // Slate and brand color variables already switch values with the root theme.
@@ -111,9 +118,11 @@ interface TabItem {
 }
 
 export const SettingsPane = ({
+  startupNotebook,
   onClose,
   onOpenTemplates,
   onOpenAiPrompts,
+  sidebarSettings,
   imageCompressionEnabled,
   onImageCompressionChange,
   shortcutSettings,
@@ -131,6 +140,7 @@ export const SettingsPane = ({
   defaultImportNotebookId,
   onOpenExecutionCenter,
   onOpenMemo,
+  onOpenNotebook,
 }: SettingsPaneProps) => {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -175,6 +185,7 @@ export const SettingsPane = ({
       key: "connectors",
       label: t("connectors.tabLabel"),
       icon: Plug,
+      badge: "Beta",
     },
     {
       key: "speech",
@@ -262,7 +273,9 @@ export const SettingsPane = ({
         return (
           <div className="grid gap-6">
             <PreferenceCard
+              sidebarSettings={sidebarSettings}
               section={key}
+              startupNotebook={startupNotebook}
               demoMode={demoMode}
               imageCompressionEnabled={imageCompressionEnabled}
               onImageCompressionChange={onImageCompressionChange}
@@ -271,8 +284,10 @@ export const SettingsPane = ({
             />
             {key === "general" ? (
               <div className="hidden divide-y divide-slate-100 overflow-hidden rounded-xl border border-slate-200 bg-card lg:block">
+                <GitHubStarSettingsLink />
                 <FeedbackLink />
                 <AuthorXSettingsLink />
+                <SponsorSettingsLink />
               </div>
             ) : null}
           </div>
@@ -339,10 +354,15 @@ export const SettingsPane = ({
         );
       case "connectors":
         return (
-          <ConnectorsCard
-            demoMode={demoMode}
-            onImported={refreshWorkspaceAfterImport}
-          />
+          <SettingsGroup>
+            <ConnectorsCard
+              demoMode={demoMode}
+              defaultNotebookId={defaultImportNotebookId}
+              onImported={refreshWorkspaceAfterImport}
+              onOpenMemo={onOpenMemo}
+              onOpenNotebook={onOpenNotebook}
+            />
+          </SettingsGroup>
         );
       case "advanced":
         return (
@@ -424,10 +444,10 @@ export const SettingsPane = ({
                   {item.badge ? (
                     <span
                       className={cn(
-                        "rounded-full px-1.5 py-0.5 text-xs font-semibold leading-none",
+                        "rounded-full px-1.5 py-0.5 text-[10px] font-normal leading-none tracking-wide",
                         isSelected
-                          ? "bg-slate-200 text-slate-950"
-                          : "bg-slate-200/80 text-slate-600"
+                          ? "bg-slate-200/70 text-slate-500"
+                          : "bg-slate-200/50 text-slate-400"
                       )}
                     >
                       {item.badge}
@@ -507,8 +527,10 @@ export const SettingsPane = ({
                 })}
               </div>
               <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200 bg-card">
+                <GitHubStarSettingsLink />
                 <FeedbackLink />
                 <AuthorXSettingsLink />
+                <SponsorSettingsLink />
               </div>
             </div>
           ) : (

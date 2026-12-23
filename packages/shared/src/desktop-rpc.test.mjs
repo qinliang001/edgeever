@@ -11,10 +11,11 @@ const rustRpcSource = readFileSync(
   new URL("../../../crates/desktop-sidecar/src/rpc.rs", import.meta.url),
   "utf8",
 );
-const rustMemoSource = readFileSync(
-  new URL("../../../crates/desktop-sidecar/src/memo.rs", import.meta.url),
-  "utf8",
-);
+const rustMemoSource = [
+  readFileSync(new URL("../../../crates/desktop-sidecar/src/memo.rs", import.meta.url), "utf8"),
+  readFileSync(new URL("../../../crates/desktop-sidecar/src/memo/batch.rs", import.meta.url), "utf8"),
+  readFileSync(new URL("../../../crates/desktop-sidecar/src/memo/search.rs", import.meta.url), "utf8"),
+].join("\n");
 const electronRpcSource = readFileSync(
   new URL("../../../apps/desktop/src/main/rpc.mjs", import.meta.url),
   "utf8",
@@ -35,7 +36,7 @@ describe("desktop sidecar RPC contract", () => {
 
   test("filters memo.list by an exact tag instead of ignoring the parameter", () => {
     expect(rustMemoSource).toContain("json_each(m.tags_json) AS memo_tag");
-    expect(rustMemoSource).toContain("LOWER(TRIM(CAST(memo_tag.value AS TEXT))) = LOWER(?5)");
+    expect(rustMemoSource).toContain("LOWER(TRIM(CAST(memo_tag.value AS TEXT))) = LOWER(?)");
   });
 
   test("derives diagram, infographic, and table list metadata without returning the document", () => {

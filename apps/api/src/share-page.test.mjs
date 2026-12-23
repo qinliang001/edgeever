@@ -119,7 +119,7 @@ describe("public memo share pages", () => {
           .run(Number(showUpdatedAt), Number(showBranding), token);
         const html = await (await render(sqlite, `/share/${token}`)).text();
         expect(html.includes("<time ")).toBe(showUpdatedAt);
-        expect(html.includes("Published with EdgeEver</a>")).toBe(showBranding);
+        expect(html.includes("Powered by EdgeEver</a> · Content is hosted independently by this site")).toBe(showBranding);
         if (showBranding) {
           expect(html).toContain('<footer lang="en" style="');
           expect(html).toContain('href="https://edgeever.org/"');
@@ -224,6 +224,33 @@ describe("public memo share pages", () => {
     expect(await (await render(sqlite, `/share/${token}.md`)).text()).toBe("Body text\n");
   });
 
+  test("hides shared notes in HTML and markdown when demo mode is enabled", async () => {
+    const sqlite = createDatabase();
+    try {
+      const htmlResponse = await renderPublicMemoSharePage(
+        new Request(`https://demo.edgeever.org/share/${token}`),
+        dbOf(sqlite),
+        async () => new Response(shell),
+        undefined,
+        { demoMode: true },
+      );
+      const html = await htmlResponse.text();
+      expect(html).not.toContain("Hello &lt;script&gt;secret()&lt;/script&gt;");
+      expect(html).not.toContain("<article id=\"edgeever-shared-note\"");
+
+      const markdownResponse = await renderPublicMemoSharePage(
+        new Request(`https://demo.edgeever.org/share/${token}.md`),
+        dbOf(sqlite),
+        async () => new Response(shell),
+        undefined,
+        { demoMode: true },
+      );
+      expect(markdownResponse.status).toBe(404);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   test("HEAD keeps the headers and omits the body", async () => {
     const response = await renderPublicMemoSharePage(
       new Request(`https://note.example/share/${token}.md`, { method: "HEAD" }),
@@ -234,7 +261,7 @@ describe("public memo share pages", () => {
     expect(await response.text()).toBe("");
   });
 
-  test("production entrypoints serve the share page from the worker", () => {
+  test("production entrypoints serve the share page from the worker", async () => {
     const worker = readFileSync("apps/api/src/index.ts", "utf8");
     const selfHosted = readFileSync("scripts/self-hosted-server.mjs", "utf8");
     const wrangler = readFileSync("wrangler.toml", "utf8");
@@ -243,7 +270,11 @@ describe("public memo share pages", () => {
     expect(worker).toContain('pathname.startsWith("/share/")');
     expect(selfHosted).toContain("renderPublicMemoSharePage");
     expect(wrangler).toContain('"/share/*"');
-    expect(webConfig).toContain("!/^\\/(?:share|s)\\//.test(url.pathname)");
+    expect(webConfig).toContain("urlPattern: isWorkspaceNavigation");
+    const { isWorkspaceNavigation } = await import("../../web/src/lib/workspace-route.ts");
+    for (const path of ["/share/token", "/s/slug", "/form/token", "/mobile-edit.html", "/note-print.html", "/tiptap-ime-test.html"]) {
+      expect(isWorkspaceNavigation({ request: { mode: "navigate" }, url: new URL(path, "https://example.org"), sameOrigin: true })).toBe(false);
+    }
   });
 });
 

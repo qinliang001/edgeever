@@ -2,9 +2,21 @@ import { pl as shared } from "@edgeever/shared/i18n/pl";
 
 export const pl = {
   ...shared,
+  githubStar: {
+    tooltip: "Zobacz na GitHubie · Zostaw gwiazdkę",
+    settingsTitle: "Zostaw gwiazdkę na GitHubie",
+    settingsSubtitle: "Wesprzyj open source",
+    milestoneTitle: "Zapisano już {{count}} notatek",
+    milestoneDescription: "Lubisz EdgeEver? Gwiazdka na GitHubie pomaga rozwijać projekt.",
+    milestoneAction: "Zostaw gwiazdkę",
+    milestoneDismiss: "Nie pokazuj ponownie",
+  },
   authorX: {
     title: "Obserwuj autora na X",
     tooltip: "Obserwuj autora na X (@tianma_if)",
+  },
+  sponsor: {
+    title: "Postaw autorowi kawę",
   },
   wechatImportSetup: {
     onboardingHint: "Włącz rozszerzenie EdgeEver, aby zapisywać rozmowy bezpośrednio z menu przekazywania do innych aplikacji w WeChat.",

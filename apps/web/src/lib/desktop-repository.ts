@@ -21,8 +21,18 @@ import {
   type MemoDetail,
 } from "@edgeever/shared";
 import { localizeDefaultMemoTemplate } from "@edgeever/shared/memo-template-seeds";
+import { buildClientSearchPlan } from "@edgeever/shared/search-segmentation";
 import type { EdgeEverRepository } from "@/lib/repository";
-import { api, getConfiguredDesktopApiBaseUrl } from "@/lib/api";
+import { api, ApiRequestError, getCachedDesktopSession, getConfiguredDesktopApiBaseUrl } from "@/lib/api";
+import {
+  combineResourceSummaries,
+  EMPTY_RESOURCE_SUMMARY,
+  emitResourcesRefreshed,
+  formatResourceSummaryScope,
+  readCachedResourceSummary,
+  summarizeResources,
+  writeCachedResourceSummary,
+} from "@/lib/resource-summary-cache";
 import { createStagedResourceListItem, mapMarkdownResourceUrls, mapTiptapResourceUrls, toApiResourceUrl, toDesktopResourceUrl } from "@/lib/desktop-resources";
 import {
   applyStagedResourceUrlRewrites,
@@ -33,6 +43,12 @@ import {
 } from "@/lib/staged-resource-repair";
 import type { ResourceListItem, ResourceStorageSummary } from "@edgeever/shared";
 import { notifySyncQueueDeferred } from "@/lib/sync-events";
+import {
+  classifyNoteLinkLookupError,
+  mapWithConcurrency,
+  resolutionFromMemo,
+  type NoteLinkResolution,
+} from "@/lib/note-link-validation";
 
 const resolveResourceUrls = <T extends { resources: Array<{ url: string }> }>(result: T): T => {
   const baseUrl = getConfiguredDesktopApiBaseUrl();
@@ -137,25 +153,24 @@ const listStagedResources = async (): Promise<ResourceListItem[]> => {
   return staged.map((item) => createStagedResourceListItem(item, now));
 };
 
-const mergeStagedResources = async <T extends { resources: ResourceListItem[]; summary: ResourceStorageSummary }>(result: T): Promise<T> => {
-  const staged = await listStagedResources();
+const mergeStagedResources = async <T extends { resources: ResourceListItem[]; summary: ResourceStorageSummary }>(
+  result: T,
+  preloadedStaged?: ResourceListItem[],
+): Promise<T> => {
+  const staged = preloadedStaged ?? await listStagedResources();
   if (staged.length === 0) return result;
-  const stagedSummary: ResourceStorageSummary = {
-    totalCount: staged.length,
-    totalBytes: staged.reduce((total, resource) => total + resource.byteSize, 0),
-    imageCount: staged.filter((resource) => resource.kind === "image").length,
-    attachmentCount: staged.filter((resource) => resource.kind === "attachment").length,
-  };
   return {
     ...result,
     resources: [...staged, ...result.resources],
-    summary: {
-      totalCount: result.summary.totalCount + stagedSummary.totalCount,
-      totalBytes: result.summary.totalBytes + stagedSummary.totalBytes,
-      imageCount: result.summary.imageCount + stagedSummary.imageCount,
-      attachmentCount: result.summary.attachmentCount + stagedSummary.attachmentCount,
-    },
+    summary: combineResourceSummaries(result.summary, summarizeResources(staged)),
   };
+};
+
+const resolveDesktopResourceScope = () => {
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const baseUrl = getConfiguredDesktopApiBaseUrl() || origin;
+  const userId = getCachedDesktopSession()?.user?.id ?? null;
+  return formatResourceSummaryScope(baseUrl, userId);
 };
 
 const request = async <M extends DesktopRpcMethod>(method: M, params: DesktopRpcParams[M]) => {
@@ -188,6 +203,34 @@ export const cancelPendingDesktopImportMemo = async (memoId: string) => {
   const result = await request("memo.delete", { memoId, permanent: true, cancelPendingCreate: true });
   window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
   return result;
+};
+
+export const openDesktopRowPage = async (tableId: string, recordId: string) => {
+  const cached = await request("memo.rowPage", { tableId, recordId });
+  if (cached.id) {
+    const { memo } = await request("memo.get", { memoId: cached.id, includeDeleted: true });
+    if (memo.isDeleted) throw new ApiRequestError("Row note in trash", 409, "row_page_trashed");
+    return { memo, cached: true };
+  }
+  if (!navigator.onLine || !getConfiguredDesktopApiBaseUrl()) {
+    throw new ApiRequestError("Connection required", 0, "row_page_offline");
+  }
+  if (cached.pending) throw new ApiRequestError("Pending table changes", 409, "row_page_pending");
+  const { memo } = await api.openTablePage(tableId, recordId).catch((error: unknown) => {
+    if (error instanceof TypeError && /failed to fetch|networkerror|fetch failed|load failed/i.test(error.message)) {
+      throw new ApiRequestError("Connection required", 0, "row_page_offline");
+    }
+    throw error;
+  });
+  await request("sync.apply", {
+    changes: [{ entityType: "memo", operation: "upsert", entityId: memo.id, memo, notebook: null }],
+    cacheRowPageSince: cached.observedChange,
+  });
+  const stored = (await request("memo.get", { memoId: memo.id })).memo;
+  if (stored.rowPage?.tableId !== tableId || stored.rowPage.recordId !== recordId) {
+    throw new Error("row_page_changed");
+  }
+  return { memo: stored, cached: false };
 };
 
 export const createDesktopRepository = (): EdgeEverRepository => ({
@@ -298,30 +341,38 @@ export const createDesktopRepository = (): EdgeEverRepository => ({
   },
 
   listResources: async () => {
+    const scope = resolveDesktopResourceScope();
     const local = await request("resource.list", { limit: 500 });
     const staged = await listStagedResources();
-    const localResult = () => mergeStagedResources(resolveResourceUrls(local));
+    const cachedRemoteSummary = readCachedResourceSummary(scope);
+    const buildLocalResult = () => mergeStagedResources(
+      resolveResourceUrls(cachedRemoteSummary ? { ...local, summary: cachedRemoteSummary } : local),
+      staged,
+    );
     const refresh = async () => {
       if (typeof navigator !== "undefined" && !navigator.onLine) return;
       try {
         const remote = await api.listResources();
+        writeCachedResourceSummary(scope, remote.summary);
         await Promise.all(remote.resources.map((resource) => request("resource.cache", { resource })));
+        emitResourcesRefreshed(await mergeStagedResources(resolveResourceUrls(remote)));
       } catch {
         // Keep the last local resource index available for offline and startup use.
       }
     };
     if (local.resources.length > 0 || staged.length > 0) {
       void refresh();
-      return localResult();
+      return buildLocalResult();
     }
-    if (typeof navigator !== "undefined" && !navigator.onLine) return localResult();
+    if (typeof navigator !== "undefined" && !navigator.onLine) return buildLocalResult();
     try {
       const remote = await api.listResources();
+      writeCachedResourceSummary(scope, remote.summary);
       await Promise.all(remote.resources.map((resource) => request("resource.cache", { resource })));
-      return mergeStagedResources(resolveResourceUrls(remote));
+      return mergeStagedResources(resolveResourceUrls(remote), staged);
     } catch (error) {
       if (staged.length > 0) {
-        return mergeStagedResources({ resources: [], summary: { totalCount: 0, totalBytes: 0, imageCount: 0, attachmentCount: 0 } });
+        return mergeStagedResources({ resources: [], summary: EMPTY_RESOURCE_SUMMARY }, staged);
       }
       throw error;
     }
@@ -400,16 +451,64 @@ export const createDesktopRepository = (): EdgeEverRepository => ({
   },
 
   listMemos: (params) => {
+    const trimmedQuery = params.q?.trim();
     const rpcParams: DesktopMemoListParams = {
       ...params,
       notebookId: params.notebookIds?.length ? null : (params.notebookId ?? null),
+      ...(trimmedQuery ? { searchPlan: buildClientSearchPlan(trimmedQuery) } : {}),
     };
     return request("memo.list", rpcParams);
+  },
+
+  listTodoMemos: async () => {
+    try {
+      return await request("memo.listTodoMemos", {});
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes("Unknown sidecar method: memo.listTodoMemos")) throw error;
+      // Compatibility fallback if the renderer runs against an older sidecar binary.
+      const memos: MemoDetail[] = [];
+      let offset = 0;
+      const limit = 200;
+      while (true) {
+        const page = await request("memo.list", { trash: false, limit, offset });
+        if (page.memos.length > 0) {
+          const details = await Promise.all(
+            page.memos.map((summary) =>
+              request("memo.get", { memoId: summary.id, includeDeleted: false })
+                .then((res) => res.memo)
+                .catch(() => null),
+            ),
+          );
+          for (const memo of details) {
+            if (memo && !memo.isDeleted) memos.push(memo);
+          }
+        }
+        if (page.memos.length < limit || !page.nextCursor) break;
+        offset += page.memos.length;
+      }
+      return { memos };
+    }
   },
 
   getMemo: async (memoId, includeDeleted = false) => {
     const result = await request("memo.get", { memoId, includeDeleted });
     return { memo: await repairDisplayedMemo(result.memo) };
+  },
+
+  resolveMemoLinks: async (memoIds) => {
+    const uniqueIds = [...new Set(memoIds.filter((id) => typeof id === "string" && id.length > 0))];
+    if (uniqueIds.length === 0) return {};
+    const results: Record<string, NoteLinkResolution> = {};
+    await mapWithConcurrency(uniqueIds, 4, async (memoId) => {
+      try {
+        const result = await request("memo.get", { memoId, includeDeleted: true });
+        results[memoId] = resolutionFromMemo(result.memo);
+      } catch (error) {
+        results[memoId] = classifyNoteLinkLookupError(error);
+      }
+    });
+    return results;
   },
 
   createMemo: (input) => {

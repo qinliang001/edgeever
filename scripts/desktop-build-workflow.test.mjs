@@ -37,6 +37,10 @@ describe("desktop release workflow", () => {
     expect(desktopBuilderConfig).toContain("PlugIns/EdgeEverShare.appex");
     expect(desktopBuilderConfig).toContain("sign: ./scripts/sign-share-extension.cjs");
     expect(desktopBuilderConfig).not.toContain("afterSign:");
+    expect(desktopBuilderConfig).toContain("mac:\n  category: public.app-category.productivity\n  icon: assets/icon.icns");
+    expect(desktopBuilderConfig).toContain("win:\n  icon: assets/icon-desktop.png");
+    expect(desktopBuilderConfig).toContain("linux:\n  icon: assets/icon-desktop.png");
+    expect(desktopBuilderConfig).toContain('- "tray.png"');
     const shareSigner = readFileSync(new URL("../apps/desktop/scripts/sign-share-extension.cjs", import.meta.url), "utf8");
     expect(shareSigner).toContain("await signApp(opts)");
     expect(shareSigner).not.toContain("await sign(opts)");
@@ -181,6 +185,11 @@ describe("desktop release workflow", () => {
     expect(desktopBuilderConfig).toContain(
       "artifactName: EdgeEver-${version}-linux-x64.${ext}",
     );
+    expect(desktopBuilderConfig).toContain("X-AppImage-Homepage: https://github.com/tianma-if/edgeever");
+    expect(desktopBuilderConfig).toContain("X-AppImage-Name: EdgeEver");
+    expect(desktopBuilderConfig).toContain("X-AppImage-Arch: x86_64");
+    expect(desktopBuilderConfig).toContain("X-AppImage-UpdateURL: https://github.com/tianma-if/edgeever");
+    expect(desktopBuilderConfig).not.toContain("X-AppImage-Version:");
     expect(workflow).toContain("name: Run packaged Linux sidecar integration tests");
     expect(workflow).toContain("name: Verify packaged Linux first launch");
     expect(workflow).toContain("xvfb-run -a bun run verify:packaged-desktop-startup");

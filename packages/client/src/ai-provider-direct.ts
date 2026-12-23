@@ -1,4 +1,5 @@
 import type { AiProvider, AiDiscoveredModel } from "@edgeever/shared";
+import { describeAiProviderHttpFailure, mergeAiRequestHeaders } from "@edgeever/shared/ai-generation";
 const normalizeAiBaseUrl = (value: string) => value.trim().replace(/\/+$/, "");
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" ? value as Record<string, unknown> : null;
 export const discoverAiModels = async (
@@ -6,6 +7,7 @@ export const discoverAiModels = async (
     provider: AiProvider;
     baseUrl: string;
     apiKey: string;
+    requestHeaders?: Record<string, string>;
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<AiDiscoveredModel[]> => {
@@ -20,6 +22,9 @@ export const discoverAiModels = async (
   } else {
     headers.set("Authorization", `Bearer ${config.apiKey}`);
   }
+  for (const [name, value] of Object.entries(mergeAiRequestHeaders(undefined, config.requestHeaders))) {
+    headers.set(name, value);
+  }
 
   const response = await fetchImpl(url, {
     method: "GET",
@@ -27,7 +32,10 @@ export const discoverAiModels = async (
     signal: AbortSignal.timeout(20_000),
   });
   if (!response.ok) {
-    throw new Error(`The model list endpoint responded with HTTP ${response.status}.`);
+    // Gateways answer model-list failures with actionable JSON bodies (e.g. New API's
+    // "无可用渠道"); surface them instead of the bare status code.
+    const raw = await response.text().catch(() => "");
+    throw new Error(describeAiProviderHttpFailure(response.status, raw));
   }
 
   const body = asRecord(await response.json());

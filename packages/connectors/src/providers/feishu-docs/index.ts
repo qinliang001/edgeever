@@ -221,6 +221,151 @@ const resolveDocumentId = async (
   return { documentId: normalized };
 };
 
+const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+const FEISHU_ENCODED_LINK_RE = /(\]\()(<)?((?:https?%3A%2F%2F|mailto%3A)[^\s)<>]+)(>)?(?=[ \t]*(?:["']|\)))/gi;
+const DECODED_SAFE_SCHEME_RE = /^(?:https?:\/\/|mailto:)/i;
+const SIMPLE_MARKDOWN_ESCAPE_RE = /\\([\\`*_{}[\]()#+\-.!|])/g;
+
+const countQuoteDepth = (prefix: string): number => {
+  let depth = 0;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (prefix[i] === ">") depth += 1;
+  }
+  return depth;
+};
+
+const sanitizeMarkdownLinkDestination = (url: string): string =>
+  url
+    .replace(/[\r\n]/g, "")
+    .replace(/ /g, "%20")
+    .replace(/\(/g, "%28")
+    .replace(/\)/g, "%29")
+    .replace(/</g, "%3C")
+    .replace(/>/g, "%3E");
+
+const decodeFeishuEncodedLinksInText = (text: string): string =>
+  text.replace(
+    FEISHU_ENCODED_LINK_RE,
+    (match, openParen: string, openAngle: string | undefined, rawUrl: string, closeAngle: string | undefined, offset: number) => {
+      if (offset > 0 && text[offset - 1] === "\\") return match;
+      try {
+        const decoded = decodeURIComponent(rawUrl);
+        if (!DECODED_SAFE_SCHEME_RE.test(decoded)) return match;
+        const safeUrl = sanitizeMarkdownLinkDestination(decoded);
+        return `${openParen}${openAngle ?? ""}${safeUrl}${closeAngle ?? ""}`;
+      } catch {
+        return match;
+      }
+    },
+  );
+
+const decodeFeishuEncodedLinksInLine = (line: string): string => {
+  let result = "";
+  let i = 0;
+  let segmentStart = 0;
+
+  while (i < line.length) {
+    if (line[i] === "\\" && i + 1 < line.length) {
+      i += 2;
+      continue;
+    }
+    if (line[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < line.length && line[tickEnd] === "`") tickEnd += 1;
+      const ticks = line.slice(i, tickEnd);
+      const closeIndex = line.indexOf(ticks, tickEnd);
+      if (closeIndex !== -1) {
+        result += decodeFeishuEncodedLinksInText(line.slice(segmentStart, i));
+        result += line.slice(i, closeIndex + ticks.length);
+        i = closeIndex + ticks.length;
+        segmentStart = i;
+        continue;
+      }
+      i = tickEnd;
+      continue;
+    }
+    i += 1;
+  }
+
+  result += decodeFeishuEncodedLinksInText(line.slice(segmentStart));
+  return result;
+};
+
+const stripDuplicateLeadingTitle = (lines: string[], title?: string): string[] => {
+  const normalizedTitle = title?.trim();
+  if (!normalizedTitle) return lines;
+
+  let firstNonEmptyIndex = 0;
+  while (firstNonEmptyIndex < lines.length && lines[firstNonEmptyIndex].trim() === "") {
+    firstNonEmptyIndex += 1;
+  }
+  if (firstNonEmptyIndex >= lines.length) return lines;
+
+  const headingMatch = lines[firstNonEmptyIndex].match(/^#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/);
+  if (!headingMatch) return lines;
+
+  const headingText = headingMatch[1].trim();
+  const unescapedHeadingText = headingText.replace(SIMPLE_MARKDOWN_ESCAPE_RE, "$1").trim();
+  if (headingText !== normalizedTitle && unescapedHeadingText !== normalizedTitle) {
+    return lines;
+  }
+
+  return lines.slice(firstNonEmptyIndex + 1);
+};
+
+/**
+ * Normalizes Feishu `docs/v1/content` Markdown exports:
+ * - Decodes percent-encoded hyperlink destinations (`https%3A%2F%2F...`, `mailto%3A...`)
+ *   outside fenced and inline code spans.
+ * - Strips the redundant leading `# <document title>` heading that Feishu prepends when it
+ *   matches the document title stored separately in EdgeEver.
+ */
+export const normalizeFeishuMarkdown = (raw: string, title?: string): string => {
+  const initialLines = stripDuplicateLeadingTitle(raw.replace(/\r\n?/g, "\n").split("\n"), title);
+  const normalized: string[] = [];
+  let fence: { char: string; length: number; quoteDepth: number } | null = null;
+
+  for (const line of initialLines) {
+    const quoteMatch = line.match(/^((?:[ \t]*>[ \t]?)*)(.*)$/);
+    const quotePrefix = quoteMatch?.[1] ?? "";
+    const rest = quoteMatch?.[2] ?? line;
+    const quoteDepth = countQuoteDepth(quotePrefix);
+
+    if (fence && quoteDepth < fence.quoteDepth) {
+      fence = null;
+    }
+
+    if (fence) {
+      normalized.push(line);
+      if (quoteDepth === fence.quoteDepth) {
+        const trimmedRest = rest.trim();
+        if (
+          trimmedRest.length >= fence.length
+          && [...trimmedRest].every((ch) => ch === fence!.char)
+        ) {
+          fence = null;
+        }
+      }
+      continue;
+    }
+
+    const fenceOpenMatch = rest.match(FENCE_OPEN_RE);
+    if (fenceOpenMatch) {
+      const marker = fenceOpenMatch[1];
+      const infoString = fenceOpenMatch[2] ?? "";
+      if (!(marker[0] === "`" && infoString.includes("`"))) {
+        fence = { char: marker[0], length: marker.length, quoteDepth };
+        normalized.push(line);
+        continue;
+      }
+    }
+
+    normalized.push(decodeFeishuEncodedLinksInLine(line));
+  }
+
+  return normalized.join("\n").trim();
+};
+
 const fetchFeishuDoc = async (
   context: ConnectorExecutionContext,
   token: string,
@@ -240,7 +385,7 @@ const fetchFeishuDoc = async (
       token,
       `/open-apis/docs/v1/content?doc_token=${encodeURIComponent(documentId)}&doc_type=docx&content_type=markdown`,
     );
-    markdown = contentData.content?.trim() ?? "";
+    markdown = normalizeFeishuMarkdown(contentData.content ?? "", title);
   } catch {
     const rawData = await feishuApi<{ content?: string }>(
       context,
@@ -486,30 +631,88 @@ export const feishuDocsProvider: ConnectorProvider = {
     });
 
     const sanitizedBlocks = stripReadOnlyTableMergeInfo(converted.blocks ?? []);
-    const firstLevelIds = new Set(converted.first_level_block_ids ?? []);
-    const topLevelBlocks = firstLevelIds.size > 0
-      ? sanitizedBlocks.filter((block) => typeof block.block_id === "string" && firstLevelIds.has(block.block_id))
-      : sanitizedBlocks;
+    const firstLevelIds = (converted.first_level_block_ids ?? []).filter((id): id is string => typeof id === "string" && id.length > 0);
+    const blockById = new Map<string, Record<string, unknown>>();
+    for (const block of sanitizedBlocks) {
+      if (typeof block.block_id === "string") {
+        blockById.set(block.block_id, block);
+      }
+    }
 
-    // Insert top-level blocks in chunks of 50
-    for (let offset = 0; offset < topLevelBlocks.length; offset += 50) {
-      const slice = topLevelBlocks.slice(offset, offset + 50).map((block) => {
-        const clone = { ...block };
-        delete clone.block_id;
+    const collectSubtree = (rootIds: string[]): Record<string, unknown>[] => {
+      const collected: Record<string, unknown>[] = [];
+      const visited = new Set<string>();
+      const visit = (id: string) => {
+        if (visited.has(id)) return;
+        const node = blockById.get(id);
+        if (!node) return;
+        visited.add(id);
+        const clone = { ...node };
         delete clone.parent_id;
-        delete clone.children;
-        return clone;
-      });
-      if (slice.length === 0) continue;
-      await feishuApi(
-        context,
-        token,
-        `/open-apis/docx/v1/documents/${encodeURIComponent(documentId)}/blocks/${encodeURIComponent(documentId)}/children`,
-        {
-          method: "POST",
-          body: { children: slice, index: -1 },
-        },
-      );
+        collected.push(clone);
+        if (Array.isArray(node.children)) {
+          for (const childId of node.children) {
+            if (typeof childId === "string") visit(childId);
+          }
+        }
+      };
+      for (const rootId of rootIds) visit(rootId);
+      return collected;
+    };
+
+    if (firstLevelIds.length > 0 && blockById.size > 0) {
+      // Use Feishu's descendant API to preserve exact first_level_block_ids order and nested blocks (e.g. table cells).
+      // Partition into batches whose total descendant block count stays safely under Feishu's 1000-block limit.
+      let batchRootIds: string[] = [];
+      let batchDescendants: Record<string, unknown>[] = [];
+      const flushBatch = async () => {
+        if (batchRootIds.length === 0 || batchDescendants.length === 0) return;
+        await feishuApi(
+          context,
+          token,
+          `/open-apis/docx/v1/documents/${encodeURIComponent(documentId)}/blocks/${encodeURIComponent(documentId)}/descendant`,
+          {
+            method: "POST",
+            body: {
+              children_id: batchRootIds,
+              descendants: batchDescendants,
+              index: -1,
+            },
+          },
+        );
+        batchRootIds = [];
+        batchDescendants = [];
+      };
+
+      for (const rootId of firstLevelIds) {
+        const subtree = collectSubtree([rootId]);
+        if (subtree.length === 0) continue;
+        if (batchDescendants.length > 0 && batchDescendants.length + subtree.length > 800) {
+          await flushBatch();
+        }
+        batchRootIds.push(rootId);
+        batchDescendants.push(...subtree);
+      }
+      await flushBatch();
+    } else if (sanitizedBlocks.length > 0) {
+      for (let offset = 0; offset < sanitizedBlocks.length; offset += 50) {
+        const slice = sanitizedBlocks.slice(offset, offset + 50).map((block) => {
+          const clone = { ...block };
+          delete clone.block_id;
+          delete clone.parent_id;
+          delete clone.children;
+          return clone;
+        });
+        await feishuApi(
+          context,
+          token,
+          `/open-apis/docx/v1/documents/${encodeURIComponent(documentId)}/blocks/${encodeURIComponent(documentId)}/children`,
+          {
+            method: "POST",
+            body: { children: slice, index: -1 },
+          },
+        );
+      }
     }
 
     const finalMeta = await feishuApi<{

@@ -19,11 +19,15 @@ import {
   eventsFromSessionUpdate,
   isAuthRequiredError,
   promptResultFailure,
+  publicAcpConfigOptions,
   registerAcpIpc,
   resolveAcpCommand,
+  sanitizeAcpConfigValues,
   sanitizeFailureDetail,
   spawnAcpChild,
 } from "./acp-host.mjs";
+import { WORKSPACE_TOOL_INSTRUCTIONS } from "./acp-process-protocol.mjs";
+import { applyConfigValuesPreview } from "./acp-config-options.mjs";
 import { ACP_OPEN_DIALOG_PROPERTIES, chooseTrustedAcpPath, createAcpPathStore } from "./acp-path-store.mjs";
 import { prepareWorkBuddyAuth } from "./workbuddy-auth.mjs";
 
@@ -87,7 +91,7 @@ const collector = () => {
   };
 };
 
-const fakeAgentSource = ({ reportPath, secretPath, allowImage, allowEmbedded, hold, requireAuth, advertiseAuth, promptRefusal, hangAuth, hangSession, failSessionBeforeLogin, workBuddyAccountApi, workBuddyLoginFailure, workBuddyUnreadable, workBuddyUnreadableAfterLogin, authMethodId = "browser", authStatusKind, advertiseAuthStatus = false, authStatusDelay = 20, stderrText, promptAuthStatusKind, codeBuddy }) => `#!/usr/bin/env bun
+const fakeAgentSource = ({ reportPath, secretPath, allowImage, allowEmbedded, hold, requireAuth, advertiseAuth, promptRefusal, hangAuth, hangSession, sessionDelayMs = 0, failSessionBeforeLogin, workBuddyAccountApi, workBuddyLoginFailure, workBuddyUnreadable, workBuddyUnreadableAfterLogin, authMethodId = "browser", authStatusKind, advertiseAuthStatus = false, authStatusDelay = 20, stderrText, promptAuthStatusKind, codeBuddy, initialConfigOptions, legacyModels, modelEffortMap, setConfigDelayMs = 0 }) => `#!/usr/bin/env bun
 import * as acp from ${JSON.stringify(sdkHref)};
 import { writeFileSync, readFileSync, appendFileSync, existsSync } from "node:fs";
 
@@ -101,7 +105,11 @@ const requireAuth = ${requireAuth ? "true" : "false"};
 const advertiseAuth = ${advertiseAuth ? "true" : "false"};
 const promptRefusal = ${promptRefusal ? JSON.stringify(promptRefusal) : "null"};
 let authenticated = false;
-const report = { initialize: null, newSession: null, permission: null, readError: null, readResult: null, prompt: null, authMethod: null };
+let sessionConfigOptions = ${JSON.stringify(initialConfigOptions ?? null)};
+const legacyModels = ${JSON.stringify(legacyModels ?? null)};
+const modelEffortMap = ${JSON.stringify(modelEffortMap ?? null)};
+const setConfigDelayMs = ${Number(setConfigDelayMs) || 0};
+const report = { initialize: null, newSession: null, permission: null, readError: null, readResult: null, prompt: null, authMethod: null, setConfigCalls: [], setModelCalls: [], sequence: [] };
 if (${workBuddyAccountApi ? "true" : "false"}) {
   try { Object.assign(report, JSON.parse(readFileSync(reportPath, "utf8"))); authenticated = report.accountLogin === true && ${workBuddyLoginFailure ? "false" : "true"}; } catch {}
 }
@@ -205,7 +213,7 @@ acp.agent({ name: "edgeever-fake-agent" })
     save();
     return {};
   })
-  .onRequest("session/new", (ctx) => {
+  .onRequest("session/new", async (ctx) => {
     if (${failSessionBeforeLogin ? "true" : "false"} && !authenticated) throw new acp.RequestError(-32603, "connection_failed");
     if (requireAuth && !authenticated) throw new acp.RequestError(-32000, "auth_required");
     report.sessionCount = (report.sessionCount ?? 0) + 1;
@@ -213,9 +221,42 @@ acp.agent({ name: "edgeever-fake-agent" })
     report.newSession = { cwd: ctx.params.cwd, mcpServers: ctx.params.mcpServers };
     save();
     if (${hangSession ? "true" : "false"}) return new Promise(() => {});
-    return { sessionId: "sess-1" };
+    if (${sessionDelayMs > 0 ? String(sessionDelayMs) : "0"} > 0) await new Promise((resolve) => setTimeout(resolve, ${sessionDelayMs > 0 ? String(sessionDelayMs) : "0"}));
+    return {
+      sessionId: "sess-1",
+      ...(sessionConfigOptions ? { configOptions: sessionConfigOptions } : {}),
+      ...(legacyModels ? { models: legacyModels } : {}),
+    };
+  })
+  .onRequest("session/set_config_option", async (ctx) => {
+    report.sequence.push("set_config_start:" + ctx.params.configId + "=" + String(ctx.params.value));
+    if (setConfigDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, setConfigDelayMs));
+    report.setConfigCalls.push({ configId: ctx.params.configId, value: ctx.params.value, type: ctx.params.type ?? null });
+    if (Array.isArray(sessionConfigOptions)) {
+      sessionConfigOptions = sessionConfigOptions.map((item) => {
+        if (item.id !== ctx.params.configId) return item;
+        return { ...item, currentValue: ctx.params.value };
+      });
+      if (modelEffortMap && ctx.params.configId === "model" && modelEffortMap[ctx.params.value]) {
+        const efforts = modelEffortMap[ctx.params.value];
+        sessionConfigOptions = sessionConfigOptions.map((item) => {
+          if (item.category !== "thought_level") return item;
+          const nextValue = efforts.some((e) => e.value === item.currentValue) ? item.currentValue : efforts[efforts.length - 1].value;
+          return { ...item, currentValue: nextValue, options: efforts };
+        });
+      }
+    }
+    report.sequence.push("set_config_end:" + ctx.params.configId + "=" + String(ctx.params.value));
+    save();
+    return { configOptions: sessionConfigOptions ?? [] };
+  })
+  .onRequest("session/set_model", (params) => params, (ctx) => {
+    report.setModelCalls.push({ modelId: ctx.params.modelId });
+    save();
+    return {};
   })
   .onRequest("session/prompt", async (ctx) => {
+    report.sequence.push("prompt_start:" + (sessionConfigOptions?.find((o) => o.id === "model")?.currentValue ?? ""));
     if (${promptAuthStatusKind ? "true" : "false"}) {
       await ctx.client.notify("_auth/status_update", { authStatus: { kind: ${JSON.stringify(promptAuthStatusKind ?? "none")}, label: "Fixture" } });
     }
@@ -376,10 +417,10 @@ describe("ACP command allow-list", () => {
     }
   });
 
-  test("resolves the three additional ACP entry points from installed commands", async () => {
+  test("resolves the additional ACP entry points from installed commands", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "edgeever-acp-extra-"));
     try {
-      for (const name of ["claude-agent-acp", "openclaw", "hermes"]) {
+      for (const name of ["claude-agent-acp", "openclaw", "opencode", "hermes"]) {
         await writeFile(path.join(directory, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
       }
       // Only the temporary directory exists, so commands installed on the
@@ -392,8 +433,10 @@ describe("ACP command allow-list", () => {
       expect(resolveAcpCommand({ id: "claudeCode" }, deps).command).toMatchObject({ command: realpathSync(path.join(directory, "claude-agent-acp")), args: [] });
       expect(resolveAcpCommand({ id: "openClaw" }, deps).command).toMatchObject({ command: realpathSync(path.join(directory, "openclaw")), args: ["acp"] });
       expect(resolveAcpCommand({ id: "hermesAgent" }, deps).command).toMatchObject({ command: realpathSync(path.join(directory, "hermes")), args: ["acp"] });
+      expect(resolveAcpCommand({ id: "openCode" }, deps).command).toMatchObject({ command: realpathSync(path.join(directory, "opencode")), args: ["acp"] });
       expect(resolveAcpCommand({ id: "openClaw" }, deps).command.env.PATH).toContain(path.join(directory, ".local", "bin"));
       expect(resolveAcpCommand({ id: "openClaw" }, { ...deps, pathEnv: "" }).state).toBe("not_installed");
+      expect(resolveAcpCommand({ id: "openCode" }, { ...deps, pathEnv: "" }).state).toBe("not_installed");
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -463,6 +506,125 @@ describe("ACP command allow-list", () => {
       },
     });
     expect(seen).toEqual(["C:\\Tools\\codex-acp", "C:\\Tools\\codex-acp.exe"]);
+  });
+
+  test("resolves the Windows opencode.exe from npm package and installer layouts", () => {
+    const npmExe = "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe";
+    const installerExe = "C:\\Users\\dev\\.opencode\\bin\\opencode.exe";
+    const win32Deps = (existing, env = {}) => ({
+      platform: "win32",
+      pathEnv: "C:\\Users\\dev\\AppData\\Roaming\\npm",
+      delimiter: ";",
+      sep: "\\",
+      home: "C:\\Users\\dev",
+      env,
+      accessSync: (candidate) => {
+        if (!existing.has(candidate)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+      },
+      statSync: (candidate) => {
+        if (!existing.has(candidate)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        return { isFile: () => true };
+      },
+      realpathSync: (candidate) => candidate,
+      existsSync: (candidate) => existing.has(candidate),
+    });
+    expect(resolveAcpCommand({ id: "openCode" }, win32Deps(new Set([npmExe]))).command).toEqual({ command: npmExe, args: ["acp"] });
+    expect(resolveAcpCommand({ id: "openCode" }, win32Deps(new Set([installerExe]))).command).toEqual({ command: installerExe, args: ["acp"] });
+    const bunExe = "C:\\Users\\dev\\.bun\\bin\\opencode.exe";
+    expect(resolveAcpCommand({ id: "openCode" }, win32Deps(new Set([bunExe]))).command).toEqual({ command: bunExe, args: ["acp"] });
+    const win32Env = { ProgramData: "C:\\ProgramData", LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local" };
+    const packageManagerCases = [
+      ["C:\\Users\\dev\\scoop\\shims\\opencode.exe", {}],
+      ["D:\\ScoopRoot\\shims\\opencode.exe", { SCOOP: "D:\\ScoopRoot" }],
+      ["E:\\ScoopGlobal\\shims\\opencode.exe", { SCOOP_GLOBAL: "E:\\ScoopGlobal" }],
+      ["C:\\ProgramData\\scoop\\shims\\opencode.exe", win32Env],
+      ["C:\\ProgramData\\chocolatey\\bin\\opencode.exe", win32Env],
+      ["C:\\Users\\dev\\AppData\\Local\\Microsoft\\WinGet\\Links\\opencode.exe", win32Env],
+    ];
+    for (const [executable, env] of packageManagerCases) {
+      expect(resolveAcpCommand({ id: "openCode" }, win32Deps(new Set([executable]), env)).command)
+        .toEqual({ command: executable, args: ["acp"] });
+    }
+    expect(resolveAcpCommand({ id: "openCode" }, win32Deps(new Set()))).toEqual({ ok: false, state: "not_installed" });
+  });
+
+  test("resolves the POSIX opencode binary from the official installer directory", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "edgeever-opencode-posix-"));
+    try {
+      const installerBinary = path.join(directory, ".opencode", "bin", "opencode");
+      await mkdir(path.dirname(installerBinary), { recursive: true });
+      await writeFile(installerBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      // A PATH installation keeps resolving before the installer fallback.
+      const binDirectory = path.join(directory, "bin");
+      await mkdir(binDirectory, { recursive: true });
+      await writeFile(path.join(binDirectory, "opencode"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const fromPath = resolveAcpCommand({ id: "openCode" }, { platform: "darwin", pathEnv: binDirectory, home: directory });
+      expect(fromPath.command.command).toBe(realpathSync(path.join(binDirectory, "opencode")));
+      // GUI launches do not source shell rc files, so the official
+      // installer's ~/.opencode/bin directory is probed when PATH misses.
+      const fromInstaller = resolveAcpCommand({ id: "openCode" }, { platform: "darwin", pathEnv: "", home: directory });
+      expect(fromInstaller.ok).toBe(true);
+      expect(fromInstaller.command.command).toBe(installerBinary);
+      expect(fromInstaller.command.args).toEqual(["acp"]);
+      expect(fromInstaller.command.env.PATH.startsWith(path.join(directory, ".local", "bin"))).toBe(true);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("resolves the POSIX opencode binary from bun, pnpm, mise, and Homebrew-on-Linux globals", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "edgeever-opencode-globals-"));
+    try {
+      const documentedLocations = [
+        [".bun/bin/opencode", "darwin"], // bun install -g
+        ["Library/pnpm/opencode", "darwin"], // pnpm setup's macOS PNPM_HOME
+        [".local/share/pnpm/opencode", "linux"], // pnpm on Linux
+        [".local/share/mise/shims/opencode", "linux"], // mise shims
+      ];
+      for (const [relative, platform] of documentedLocations) {
+        const binary = path.join(directory, ...relative.split("/"));
+        await mkdir(path.dirname(binary), { recursive: true });
+        await writeFile(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        const resolved = resolveAcpCommand({ id: "openCode" }, { platform, pathEnv: "", home: directory });
+        expect(resolved.ok, relative).toBe(true);
+        expect(resolved.command.command).toBe(binary);
+        expect(resolved.command.args).toEqual(["acp"]);
+        await rm(path.dirname(binary), { recursive: true, force: true });
+      }
+      // mise shims are symlinks to the mise binary and dispatch on argv[0];
+      // the launcher must validate the target but keep argv[0] as the shim.
+      const miseDir = path.join(directory, ".local", "share", "mise", "shims");
+      const miseBinary = path.join(directory, "opt", "mise", "bin", "mise");
+      await mkdir(miseDir, { recursive: true });
+      await mkdir(path.dirname(miseBinary), { recursive: true });
+      await writeFile(miseBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const miseShim = path.join(miseDir, "opencode");
+      await symlink(miseBinary, miseShim);
+      const shimResolved = resolveAcpCommand({ id: "openCode" }, { platform: "linux", pathEnv: "", home: directory });
+      expect(shimResolved.ok).toBe(true);
+      expect(shimResolved.command.command).toBe(miseShim);
+      expect(shimResolved.command.args).toEqual(["acp"]);
+      // Homebrew's Linux prefix sits outside $HOME, so it needs a fake filesystem.
+      const brewBinary = "/home/linuxbrew/.linuxbrew/bin/opencode";
+      const existing = new Set([brewBinary]);
+      const missing = Object.assign(new Error("missing"), { code: "ENOENT" });
+      const linuxDeps = {
+        platform: "linux",
+        pathEnv: "",
+        home: directory,
+        env: {},
+        accessSync: (candidate) => { if (!existing.has(candidate)) throw missing; },
+        statSync: (candidate) => { if (!existing.has(candidate)) throw missing; return { isFile: () => true }; },
+        realpathSync: (candidate) => candidate,
+        existsSync: (candidate) => existing.has(candidate),
+      };
+      const resolved = resolveAcpCommand({ id: "openCode" }, linuxDeps);
+      expect(resolved.ok).toBe(true);
+      expect(resolved.command.command).toBe(brewBinary);
+      expect(resolved.command.args).toEqual(["acp"]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   test("runs an installed Grok Build CLI through its built-in ACP mode", async () => {
@@ -898,11 +1060,26 @@ describe("ACP prompt blocks", () => {
     expect(serialized).not.toContain("resource_link");
     expect(allowed.rejectedAttachments).toEqual([]);
   });
+
+  test("guides ACP agents on reading note attachments, multimodal autonomy, and temporary file cleanup", () => {
+    expect(WORKSPACE_TOOL_INSTRUCTIONS).toContain("list_memo_resources");
+    expect(WORKSPACE_TOOL_INSTRUCTIONS).toContain("read_resource");
+    expect(WORKSPACE_TOOL_INSTRUCTIONS).toContain("create_resource_download_url");
+    expect(WORKSPACE_TOOL_INSTRUCTIONS).toContain("without requiring a separate EdgeEver speech-transcription configuration");
+    expect(WORKSPACE_TOOL_INSTRUCTIONS).toContain("system temp directory or an isolated temporary directory");
+    expect(WORKSPACE_TOOL_INSTRUCTIONS).toContain("cite attachment filenames");
+  });
 });
 
 describe("ACP spawn and failure mapping", () => {
   test("forces shell false and refuses the home directory as cwd", async () => {
-    const source = await Bun.file(new URL("./acp-host.mjs", import.meta.url)).text();
+    const source = (await Promise.all([
+      "./acp-host.mjs",
+      "./acp-command-resolution.mjs",
+      "./acp-process-protocol.mjs",
+      "./acp-session-connect.mjs",
+      "./acp-ipc.mjs",
+    ].map((file) => Bun.file(new URL(file, import.meta.url)).text()))).join("\n");
     expect(source).toContain("shell: false");
     expect(source).not.toContain("shell: true");
     expect(() => createAcpSpawnPlan("/bin/echo", home)).toThrow(/invalid_workspace/);
@@ -1097,6 +1274,83 @@ const stdioPipesWork = await (async () => {
 })();
 const sessionTest = stdioPipesWork ? test : test.skip;
 
+describe("ACP configOptions normalization", () => {
+  test("normalizes flat, grouped, boolean, and legacy session.models payloads", () => {
+    const grouped = publicAcpConfigOptions([
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gpt-5.4",
+        options: [
+          { group: "openai", name: "OpenAI", options: [{ value: "gpt-5.4", name: "GPT-5.4" }] },
+          { group: "xai", name: "xAI", options: [{ value: "grok-4", name: "Grok 4" }] },
+        ],
+      },
+      {
+        id: "thinking",
+        name: "Thinking",
+        category: "thought_level",
+        type: "boolean",
+        currentValue: true,
+      },
+    ]);
+    expect(grouped.legacyModelConfigId).toBeNull();
+    expect(grouped.configOptions).toEqual([
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gpt-5.4",
+        options: [
+          { value: "gpt-5.4", name: "GPT-5.4", group: "OpenAI" },
+          { value: "grok-4", name: "Grok 4", group: "xAI" },
+        ],
+      },
+      {
+        id: "thinking",
+        name: "Thinking",
+        category: "thought_level",
+        type: "boolean",
+        currentValue: true,
+      },
+    ]);
+
+    const legacy = publicAcpConfigOptions(undefined, {
+      currentModelId: "grok-4",
+      availableModels: [
+        { modelId: "grok-4", name: "Grok 4", description: "Default" },
+        { modelId: "grok-4-fast", name: "Grok 4 Fast" },
+      ],
+    });
+    expect(legacy.legacyModelConfigId).toBe("model");
+    expect(legacy.configOptions).toEqual([
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "grok-4",
+        options: [
+          { value: "grok-4", name: "Grok 4", description: "Default" },
+          { value: "grok-4-fast", name: "Grok 4 Fast" },
+        ],
+      },
+    ]);
+
+    expect(sanitizeAcpConfigValues({ model: "gpt-5.4", thinking: false, bad: 123, empty: "" }))
+      .toEqual({ model: "gpt-5.4", thinking: false });
+    expect(sanitizeAcpConfigValues([])).toBeNull();
+
+    const preview = applyConfigValuesPreview(grouped.configOptions, { model: "grok-4", thinking: false, missing: "x" });
+    expect(preview.find((o) => o.id === "model")?.currentValue).toBe("grok-4");
+    expect(preview.find((o) => o.id === "thinking")?.currentValue).toBe(false);
+    expect(grouped.configOptions[0].currentValue).toBe("gpt-5.4");
+  });
+});
+
 describe("ACP stdio session", () => {
   const attachments = () => ([
     { filename: "/Users/me/secret.pdf", mediaType: "application/pdf", dataBase64: encode("%PDF-1.7") },
@@ -1154,6 +1408,54 @@ describe("ACP stdio session", () => {
         { event: "spawned", requestId: "probe-antigravity", pid },
         { event: "exited", requestId: "probe-antigravity", pid, code: null, signal: "SIGTERM" },
       ]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  sessionTest("forwards Linux GNOME manual system proxy env when probing Antigravity ACP", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "edgeever-acp-linux-proxy-"));
+    try {
+      const reportPath = path.join(directory, "report.json");
+      const scriptPath = await writeFakeAgent(directory, {
+        reportPath,
+        secretPath: path.join(directory, "secret.txt"),
+        allowImage: true,
+        allowEmbedded: true,
+        hold: false,
+      });
+      const wrapper = path.join(directory, "wrap.sh");
+      await writeFile(wrapper, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)}\n`);
+      await chmod(wrapper, 0o755);
+      const { spawn } = await import("node:child_process");
+      const spawned = [];
+      const runtime = createAcpHostRuntime({
+        platform: "linux",
+        env: {},
+        readLinuxProxy: () => [
+          "org.gnome.system.proxy mode 'manual'",
+          "org.gnome.system.proxy use-same-proxy true",
+          "org.gnome.system.proxy ignore-hosts ['localhost', '127.0.0.1', '::1']",
+          "org.gnome.system.proxy.http host '127.0.0.1'",
+          "org.gnome.system.proxy.http port 12334",
+          "org.gnome.system.proxy.http use-authentication false",
+        ].join("\n"),
+        spawnImpl(command, args, options) {
+          spawned.push({
+            httpProxy: options.env?.HTTP_PROXY,
+            httpsProxy: options.env?.HTTPS_PROXY,
+            noProxy: options.env?.NO_PROXY,
+          });
+          return spawn(command, args, options);
+        },
+      });
+      const probed = await runtime.probeAdapter({ id: "antigravity", path: wrapper });
+      expect(probed.state).toBe("available");
+      expect(spawned[0]).toEqual({
+        httpProxy: "http://127.0.0.1:12334",
+        httpsProxy: "http://127.0.0.1:12334",
+        noProxy: "localhost,127.0.0.1,::1",
+      });
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -1295,6 +1597,32 @@ describe("ACP stdio session", () => {
       }
     }, 15_000);
   }
+
+  sessionTest("uses the relaxed prompt handshake timeout for cold-start prompts without slowing probes", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "edgeever-acp-prompt-handshake-"));
+    try {
+      const scriptPath = await writeFakeAgent(directory, {
+        reportPath: path.join(directory, "report.json"),
+        secretPath: path.join(directory, "secret.txt"),
+        sessionDelayMs: 900,
+      });
+      const runtime = createAcpHostRuntime({
+        handshakeTimeoutMs: 400,
+        promptHandshakeTimeoutMs: 3_000,
+        adapterManager: { get: (id) => id === "codex" ? { version: "2.1.1", command: { command: process.execPath, args: [scriptPath] } } : null },
+        pathEnv: "",
+      });
+      const probed = await runtime.probeAdapter({ id: "codex" });
+      expect(probed).toMatchObject({ state: "failed", detail: "connection_timeout" });
+
+      const oneShotEvents = collector();
+      await runtime.prompt({ adapterId: "codex", prompt: "Hello one-shot", noteAccess: false }, oneShotEvents.emit);
+      await oneShotEvents.waitFor((event) => event.type === "done");
+      expect(runtime.listAdapters().find((adapter) => adapter.id === "codex")?.state).toBe("available");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   sessionTest("an EdgeEver MCP setup failure does not mark a healthy Agent as disconnected", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "edgeever-acp-mcp-status-"));
@@ -1453,6 +1781,69 @@ describe("ACP stdio session", () => {
       expect(report.newSession.mcpServers).toEqual([]);
       expect(report.prompt).toEqual([{ type: "text", text: "Hello" }]);
       expect(report.permission?.outcome).toEqual({ outcome: "selected", optionId: "allow" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  sessionTest("starts opencode ACP sessions with the EdgeEver note access MCP server", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "edgeever-opencode-acp-"));
+    const reportPath = path.join(directory, "report.json");
+    try {
+      const scriptPath = await writeFakeAgent(directory, {
+        reportPath,
+        secretPath: path.join(directory, "secret.txt"),
+        allowImage: false,
+        allowEmbedded: false,
+        hold: false,
+      });
+      const executable = path.join(directory, "opencode");
+      await writeFile(executable, await readFile(scriptPath), { mode: 0o755 });
+      const runtime = createAcpHostRuntime({
+        pathEnv: `${directory}${path.delimiter}${path.dirname(process.execPath)}`,
+        home: directory,
+        mcpAccess: () => ({ baseUrl: "https://notes.example", sessionToken: "login-secret" }),
+        startMcpBridge: () => ({ url: "http://127.0.0.1:12345", secret: "temporary-secret", close: async () => {} }),
+      });
+      const events = collector();
+      await runtime.prompt({ adapterId: "openCode", prompt: "Hello" }, events.emit);
+      await events.waitFor((event) => event.type === "done");
+      const report = await readReport(reportPath);
+      expect(report.newSession.mcpServers[0].name).toBe("edgeever-current-workspace");
+      expect(report.prompt).toHaveLength(1);
+      expect(report.prompt[0].text).toContain("## Background tool rules\nFor EdgeEver note operations");
+      expect(report.prompt[0].text.endsWith("## Current user request\nHello")).toBe(true);
+      expect(report.permission?.outcome).toEqual({ outcome: "selected", optionId: "allow" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  sessionTest("cancels ACP permission requests when allowPermissions is false", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "edgeever-acp-deny-perm-"));
+    const reportPath = path.join(directory, "report.json");
+    try {
+      const scriptPath = await writeFakeAgent(directory, {
+        reportPath,
+        secretPath: path.join(directory, "secret.txt"),
+        allowImage: false,
+        allowEmbedded: false,
+        hold: false,
+      });
+      const runtime = createAcpHostRuntime({
+        adapterManager: { get: (id) => id === "codex" ? { command: { command: process.execPath, args: [scriptPath] } } : null },
+        mcpAccess: () => { throw new Error("isolated plugin call must not request note MCP access"); },
+      });
+      const events = collector();
+      await runtime.prompt(
+        { adapterId: "codex", prompt: "Summarize RSS", noteAccess: false, allowPermissions: false },
+        events.emit,
+      );
+      await events.waitFor((event) => event.type === "done");
+      const report = await readReport(reportPath);
+      expect(report.newSession.mcpServers).toEqual([]);
+      expect(report.permission?.outcome).toEqual({ outcome: "cancelled" });
+      await waitUntilExited(Number(await readFile(`${reportPath}.pid`, "utf8")));
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -2182,13 +2573,276 @@ describe("ACP stdio session", () => {
     const result = await runtime.prompt({ adapterId: "codex", prompt: "hello", sessionKey: "../secret" }, events.emit);
     expect(await events.waitFor((event) => event.type === "error")).toEqual({ requestId: result.requestId, type: "error", message: "invalid_session" });
   });
+
+  sessionTest("reads and live-switches ACP model and thought_level options and applies persisted prefs in model-first order", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "edgeever-acp-config-"));
+    const reportPath = path.join(directory, "report.json");
+    try {
+      const scriptPath = await writeFakeAgent(directory, {
+        reportPath,
+        secretPath: path.join(directory, "secret.txt"),
+        initialConfigOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-3.8-flash",
+            options: [
+              { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            ],
+          },
+          {
+            id: "thinking_level",
+            name: "Thinking Level",
+            category: "thought_level",
+            type: "select",
+            currentValue: "high",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+            ],
+          },
+        ],
+        modelEffortMap: {
+          "gemini-4-neon": [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" },
+          ],
+          "gemini-3.8-flash": [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+          ],
+        },
+      });
+      const runtime = createAcpHostRuntime({
+        adapterManager: { get: () => ({ command: { command: process.execPath, args: [scriptPath] } }) },
+      });
+      try {
+        const prepared = await runtime.prepare({ adapterId: "antigravity", sessionKey: "chat-1", noteAccess: false });
+        expect(prepared.ready).toBe(true);
+        expect(prepared.configOptions?.find((o) => o.id === "model")?.currentValue).toBe("gemini-3.8-flash");
+
+        const afterModel = await runtime.setConfigOption({
+          adapterId: "antigravity",
+          sessionKey: "chat-1",
+          noteAccess: false,
+          configId: "model",
+          value: "gemini-4-neon",
+        });
+        expect(afterModel.ok).toBe(true);
+        expect(afterModel.configOptions?.find((o) => o.id === "thinking_level")?.options.some((e) => e.value === "xhigh")).toBe(true);
+
+        const afterThink = await runtime.setConfigOption({
+          adapterId: "antigravity",
+          sessionKey: "chat-1",
+          noteAccess: false,
+          configId: "thinking_level",
+          value: "xhigh",
+        });
+        expect(afterThink.ok).toBe(true);
+        expect(afterThink.configOptions?.find((o) => o.id === "thinking_level")?.currentValue).toBe("xhigh");
+
+        const second = await runtime.prepare({
+          adapterId: "antigravity",
+          sessionKey: "chat-2",
+          noteAccess: false,
+          configValues: { thinking_level: "xhigh", model: "gemini-4-neon" },
+        });
+        expect(second.ready).toBe(true);
+        expect(second.configOptions?.find((o) => o.id === "model")?.currentValue).toBe("gemini-4-neon");
+        expect(second.configOptions?.find((o) => o.id === "thinking_level")?.currentValue).toBe("xhigh");
+      } finally {
+        await runtime.releaseWarmSessions();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  sessionTest("isolates warm sessions, respects antigravityMode/customPath cache, overlays non-live prefs, and serializes config vs prompt", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "edgeever-acp-config-isolation-"));
+    const reportPath = path.join(directory, "report.json");
+    try {
+      const scriptPath = await writeFakeAgent(directory, {
+        reportPath,
+        secretPath: path.join(directory, "secret.txt"),
+        setConfigDelayMs: 80,
+        initialConfigOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-3.8-flash",
+            options: [
+              { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            ],
+          },
+        ],
+      });
+      const runtime = createAcpHostRuntime({
+        adapterManager: { get: () => ({ command: { command: process.execPath, args: [scriptPath] } }) },
+      });
+      try {
+        // Probe standalone populates latestStatus with unconfigured default; CLI mode must not reuse standalone cache.
+        const probed = await runtime.probeAdapter({ id: "antigravity" });
+        expect(probed.state).toBe("available");
+
+        const cliPassive = await runtime.getConfigOptions({
+          adapterId: "antigravity",
+          path: scriptPath,
+          launchMode: "cli",
+          configValues: { model: "gemini-4-neon" },
+        });
+        expect(cliPassive).toEqual({ ok: true, configOptions: [], live: false });
+
+        // Standalone passive fallback overlays saved preference onto cached probe defaults.
+        const standalonePassive = await runtime.getConfigOptions({
+          adapterId: "antigravity",
+          launchMode: "standalone",
+          configValues: { model: "gemini-4-neon" },
+        });
+        expect(standalonePassive.live).toBe(false);
+        expect(standalonePassive.configOptions.find((o) => o.id === "model")?.currentValue).toBe("gemini-4-neon");
+
+        // Prepare chat-1, then ensure chat-2 (not prepared) and sessionless calls do NOT borrow chat-1's warm session.
+        await runtime.prepare({ adapterId: "antigravity", sessionKey: "chat-1", noteAccess: false });
+        const chat2WithoutPrepare = await runtime.getConfigOptions({
+          adapterId: "antigravity",
+          sessionKey: "chat-2",
+          noteAccess: false,
+          configValues: { model: "gemini-4-neon" },
+        });
+        expect(chat2WithoutPrepare.live).toBe(false);
+
+        const sessionlessFetch = await runtime.getConfigOptions({
+          adapterId: "antigravity",
+          noteAccess: false,
+          configValues: { model: "gemini-4-neon" },
+        });
+        expect(sessionlessFetch.live).toBe(false);
+
+        // Concurrent setConfigOption and prompt on chat-1 must serialize: set_config completes before prompt starts,
+        // and prompt must not revert the newly selected model with stale configValues.
+        const configPromise = runtime.setConfigOption({
+          adapterId: "antigravity",
+          sessionKey: "chat-1",
+          noteAccess: false,
+          configId: "model",
+          value: "gemini-4-neon",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        const events = collector();
+        const promptPromise = runtime.prompt({
+          adapterId: "antigravity",
+          sessionKey: "chat-1",
+          noteAccess: false,
+          prompt: "hello",
+          configValues: { model: "gemini-3.8-flash" },
+        }, events.emit);
+        const [configResult] = await Promise.all([configPromise, promptPromise]);
+        expect(configResult.ok).toBe(true);
+        await events.waitFor((event) => event.type === "done");
+        const report = await readReport(reportPath);
+        expect(report.sequence).toEqual([
+          "set_config_start:model=gemini-4-neon",
+          "set_config_end:model=gemini-4-neon",
+          "prompt_start:gemini-4-neon",
+        ]);
+      } finally {
+        await runtime.releaseWarmSessions();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  sessionTest("supports legacy ACP session.models via session/set_model and boolean thought toggles", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "edgeever-acp-legacy-config-"));
+    const reportPath = path.join(directory, "report.json");
+    try {
+      const scriptPath = await writeFakeAgent(directory, {
+        reportPath,
+        secretPath: path.join(directory, "secret.txt"),
+        legacyModels: {
+          currentModelId: "grok-4",
+          availableModels: [
+            { modelId: "grok-4", name: "Grok 4" },
+            { modelId: "grok-4-heavy", name: "Grok 4 Heavy" },
+          ],
+        },
+        initialConfigOptions: [
+          {
+            id: "thinking",
+            name: "Thinking",
+            category: "thought_level",
+            type: "boolean",
+            currentValue: true,
+          },
+        ],
+      });
+      const runtime = createAcpHostRuntime({
+        adapterManager: { get: () => ({ command: { command: process.execPath, args: [scriptPath] } }) },
+      });
+      try {
+        const fetched = await runtime.getConfigOptions({
+          adapterId: "grokBuild",
+          sessionKey: "grok-chat",
+          noteAccess: false,
+          prepareIfMissing: true,
+        });
+        expect(fetched.ok).toBe(true);
+        expect(fetched.live).toBe(true);
+        expect(fetched.configOptions.map((o) => o.id)).toEqual(["model", "thinking"]);
+
+        const switchedModel = await runtime.setConfigOption({
+          adapterId: "grokBuild",
+          sessionKey: "grok-chat",
+          noteAccess: false,
+          configId: "model",
+          value: "grok-4-heavy",
+        });
+        expect(switchedModel.ok).toBe(true);
+        expect(switchedModel.configOptions?.find((o) => o.id === "model")?.currentValue).toBe("grok-4-heavy");
+
+        const switchedThinking = await runtime.setConfigOption({
+          adapterId: "grokBuild",
+          sessionKey: "grok-chat",
+          noteAccess: false,
+          configId: "thinking",
+          value: false,
+        });
+        expect(switchedThinking.ok).toBe(true);
+        expect(switchedThinking.configOptions?.find((o) => o.id === "model")?.currentValue).toBe("grok-4-heavy");
+        expect(switchedThinking.configOptions?.find((o) => o.id === "thinking")?.currentValue).toBe(false);
+
+        const report = await readReport(reportPath);
+        expect(report.setModelCalls).toEqual([{ modelId: "grok-4-heavy" }]);
+        expect(report.setConfigCalls).toEqual([{ configId: "thinking", value: false, type: "boolean" }]);
+      } finally {
+        await runtime.releaseWarmSessions();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
 
 test("desktop preload and main process expose the ACP host", async () => {
   const [main, preload, host] = await Promise.all([
-    Bun.file(new URL("./index.mjs", import.meta.url)).text(),
+    Promise.all([
+      Bun.file(new URL("./index.mjs", import.meta.url)).text(),
+      Bun.file(new URL("./main-ipc-handlers.mjs", import.meta.url)).text(),
+    ]).then((parts) => parts.join("\n")),
     Bun.file(new URL("../preload/index.cjs", import.meta.url)).text(),
-    Bun.file(new URL("./acp-host.mjs", import.meta.url)).text(),
+    Promise.all([
+      "./acp-host.mjs",
+      "./acp-ipc.mjs",
+    ].map((file) => Bun.file(new URL(file, import.meta.url)).text())).then((parts) => parts.join("\n")),
   ]);
   expect(main).toContain("registerAcpIpc(ipcMain, createAcpHostRuntime({");
   expect(main).toContain("await releaseDesktopAcpSessions().catch(() => {});");
@@ -2201,6 +2855,8 @@ test("desktop preload and main process expose the ACP host", async () => {
   expect(preload).toContain('clearAcpAdapterPath: () => ipcRenderer.invoke("desktop:acp-clear-path", "antigravity")');
   expect(preload).toContain('probeAcpAdapter: (input) => ipcRenderer.invoke("desktop:acp-probe", input)');
   expect(preload).toContain('prepareAcp: (input) => ipcRenderer.invoke("desktop:acp-prepare", input)');
+  expect(preload).toContain('getAcpConfigOptions: (input) => ipcRenderer.invoke("desktop:acp-get-config", input)');
+  expect(preload).toContain('setAcpConfigOption: (input) => ipcRenderer.invoke("desktop:acp-set-config", input)');
   expect(preload).toContain('promptAcp: (input) => ipcRenderer.invoke("desktop:acp-prompt", input)');
   expect(preload).toContain('cancelAcp: (requestId) => ipcRenderer.invoke("desktop:acp-cancel", requestId)');
   expect(preload).toContain('ipcRenderer.on("desktop:acp-event"');
@@ -2209,8 +2865,10 @@ test("desktop preload and main process expose the ACP host", async () => {
   expect(main).toContain("openExternal: (url) => shell.openExternal(url)");
   const handlers = new Map();
   registerAcpIpc({ handle: (channel, handler) => handlers.set(channel, handler) });
-  expect([...handlers.keys()]).toEqual(["desktop:acp-list", "desktop:acp-set-mode", "desktop:acp-choose-path", "desktop:acp-clear-path", "desktop:acp-probe", "desktop:acp-install", "desktop:acp-authenticate", "desktop:acp-cancel-auth", "desktop:acp-reopen-login", "desktop:acp-prepare", "desktop:acp-prompt", "desktop:acp-cancel"]);
+  expect([...handlers.keys()]).toEqual(["desktop:acp-list", "desktop:acp-set-mode", "desktop:acp-choose-path", "desktop:acp-clear-path", "desktop:acp-probe", "desktop:acp-install", "desktop:acp-authenticate", "desktop:acp-cancel-auth", "desktop:acp-reopen-login", "desktop:acp-prepare", "desktop:acp-get-config", "desktop:acp-set-config", "desktop:acp-prompt", "desktop:acp-cancel"]);
   await expect(handlers.get("desktop:acp-prompt")({ sender: {} }, { prompt: "test" })).rejects.toThrow("acp_prompt_forbidden");
+  await expect(handlers.get("desktop:acp-get-config")({ sender: {} }, { adapterId: "codex" })).rejects.toThrow("acp_config_forbidden");
+  await expect(handlers.get("desktop:acp-set-config")({ sender: {} }, { adapterId: "codex", configId: "model", value: "gpt-5.4" })).rejects.toThrow("acp_config_forbidden");
   // Sign-in controls follow the same sender check as starting a sign-in.
   expect(() => handlers.get("desktop:acp-cancel-auth")({ sender: {} }, "codebuddy")).toThrow("adapter_auth_forbidden");
   expect(() => handlers.get("desktop:acp-reopen-login")({ sender: {} }, "codebuddy")).toThrow("adapter_auth_forbidden");

@@ -1,7 +1,20 @@
+import { mergeAiRequestHeaders } from "./ai-request-headers";
 import type { AiOutputBudgetMode } from "./ai-model-capabilities";
 import { createClientUuid } from "./client-id";
 import type { AiAttachmentInput } from "./schemas";
 import type { AiProvider } from "./types";
+
+export {
+  AI_REQUEST_HEADER_LIMITS,
+  mergeAiRequestHeaders,
+  normalizeAiRequestHeaders,
+  parseAiRequestHeaders,
+  validateAiRequestHeaders,
+} from "./ai-request-headers";
+export type {
+  AiRequestHeaderValidationIssue,
+  AiRequestHeaderValidationResult,
+} from "./ai-request-headers";
 
 export type AiGenerationResultBoundary = Readonly<{
   start: string;
@@ -12,6 +25,7 @@ export type AiDirectTarget = {
   provider: AiProvider;
   baseUrl: string;
   modelId: string;
+  requestHeaders?: Record<string, string>;
 };
 
 export type AiPreparedGeneration = AiDirectTarget & {
@@ -182,10 +196,73 @@ export const createAiGenerationStreamNormalizer = (resultBoundary: AiGenerationR
 };
 
 export const redactAiProviderError = (value: string) =>
-  value.replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/x-api-key["'\s:=]+[^\s"']+/gi, "x-api-key [redacted]")
-    .replace(/x-goog-api-key["'\s:=]+[^\s"']+/gi, "x-goog-api-key [redacted]")
+  // The token class stops at quotes and closing brackets so redacted bodies stay readable.
+  // Credential-shaped tokens (sk-…, AIza…) are redacted even without a header prefix,
+  // since provider auth failures echo them bare (e.g. "Incorrect API key provided: sk-…").
+  value.replace(/Bearer\s+[^\s"'})\]]+/gi, "Bearer [redacted]")
+    .replace(/x-api-key["'\s:=]+[^\s"'})\]]+/gi, "x-api-key [redacted]")
+    .replace(/x-goog-api-key["'\s:=]+[^\s"'})\]]+/gi, "x-goog-api-key [redacted]")
+    .replace(/sk-[A-Za-z0-9_-]{16,}/gi, "[redacted]")
+    .replace(/AIza[0-9A-Za-z_-]{30,}/g, "[redacted]")
     .slice(0, 1000);
+
+const aiGatewayMessageKeys = ["message", "detail", "description"] as const;
+
+const pickAiGatewayErrorMessage = (value: unknown, depth: number): string | null => {
+  if (depth > 3) return null;
+  if (typeof value === "string") return value.trim() || null;
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  for (const key of aiGatewayMessageKeys) {
+    if (typeof record[key] === "string" && (record[key] as string).trim()) return record[key] as string;
+  }
+  if ("error" in record) return pickAiGatewayErrorMessage(record.error, depth + 1);
+  return null;
+};
+
+const parseAiGatewayErrorBody = (body: string) => {
+  try {
+    return JSON.parse(body) as unknown;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The gateway's own error message inside a failed response body, credential-redacted and
+ * capped, or null when the body carries nothing usable. Powers describeAiProviderHttpFailure
+ * and falls back to the redacted raw body so settings and direct-request errors keep context.
+ */
+export const aiGatewayFailureMessage = (body: string) => {
+  const trimmed = body.trim();
+  const parsed = trimmed ? parseAiGatewayErrorBody(trimmed) : null;
+  return redactAiProviderError(parsed === null ? trimmed : pickAiGatewayErrorMessage(parsed, 0) ?? trimmed) || null;
+};
+
+/**
+ * Only the structured gateway-authored message extracted from a JSON error body,
+ * credential-redacted and capped, or null for plain-text and message-less bodies.
+ * Companion chat diagnostics use this variant so raw response bodies (HTML proxy
+ * pages, JSON debug payloads with upstream URLs) never cross the UI boundary.
+ */
+export const aiGatewayExtractedFailureMessage = (body: string) => {
+  const trimmed = body.trim();
+  const parsed = trimmed ? parseAiGatewayErrorBody(trimmed) : null;
+  const message = parsed === null ? null : pickAiGatewayErrorMessage(parsed, 0);
+  return message ? redactAiProviderError(message) || null : null;
+};
+
+/**
+ * Turns a failed gateway response body into a user-facing detail string. Gateways ahead of
+ * Anthropic-compatible endpoints (e.g. New API / One API) answer errors such as
+ * `{"error":{"message":"分组 svip 下模型 xx 无可用渠道"}}` on HTTP 503; surfacing only the
+ * status code hides the actionable reason. Falls back to the redacted raw body, and never
+ * returns credentials that appeared in the response.
+ */
+export const describeAiProviderHttpFailure = (status: number, body: string) => {
+  const detail = aiGatewayFailureMessage(body);
+  return detail ? `HTTP ${status}: ${detail}` : `The AI provider responded with HTTP ${status}.`;
+};
 
 export type AiDirectProviderRequest = {
   url: string;
@@ -231,13 +308,13 @@ export const buildAiDirectProviderRequest = (
     }
     return {
       url: `${baseUrl}/messages`,
-      headers: {
+      headers: mergeAiRequestHeaders({
         "content-type": "application/json",
         accept: "text/event-stream",
         "x-api-key": prepared.apiKey,
         "anthropic-version": "2023-06-01",
         "anthropic-dangerous-direct-browser-access": "true",
-      },
+      }, prepared.requestHeaders),
       body: JSON.stringify({
         model: prepared.modelId,
         // Anthropic requires max_tokens; instances never send null for it, keep a safe default.
@@ -257,11 +334,11 @@ export const buildAiDirectProviderRequest = (
     }
     return {
       url: `${baseUrl}/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse`,
-      headers: {
+      headers: mergeAiRequestHeaders({
         "content-type": "application/json",
         accept: "text/event-stream",
         "x-goog-api-key": prepared.apiKey,
-      },
+      }, prepared.requestHeaders),
       body: JSON.stringify({
         system_instruction: { parts: [{ text: prepared.system }] },
         contents: [{ role: "user", parts }],
@@ -290,11 +367,11 @@ export const buildAiDirectProviderRequest = (
   }
   return {
     url: `${baseUrl}/chat/completions`,
-    headers: {
+    headers: mergeAiRequestHeaders({
       "content-type": "application/json",
       accept: "text/event-stream",
       authorization: `Bearer ${prepared.apiKey}`,
-    },
+    }, prepared.requestHeaders),
     body: JSON.stringify({
       model: prepared.modelId,
       ...(prepared.maxOutputTokens === null ? {} : { max_tokens: prepared.maxOutputTokens }),

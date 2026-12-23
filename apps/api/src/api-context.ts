@@ -1,4 +1,5 @@
 import type { Context } from "hono";
+import type { ConnectorRegistry } from "@edgeever/connectors";
 import type { TokenNotebookAccess, TokenNotebookAccessLevel } from "@edgeever/shared";
 import type { CloudflareStorageBindings } from "./cloudflare-storage-adapter";
 import type { StorageAdapter } from "./storage-contract";
@@ -7,6 +8,8 @@ import type { PosterRenderRequest, requestPosterRender } from "./poster-render-s
 export type Bindings = {
   /** Runtime driver for public-only egress; no platform-specific business logic. */
   publicNetworkFetch?: (input: string, init: RequestInit) => Promise<Response>;
+  /** Optional connector registry override (primarily for tests); Cloudflare and Docker servers share the universal registry. */
+  connectorRegistry?: ConnectorRegistry;
   /** The only persistence dependency exposed to application code. */
   storage: StorageAdapter;
   enqueuePosterRender?: (input: PosterRenderRequest) => ReturnType<typeof requestPosterRender>;
@@ -41,11 +44,27 @@ export type Bindings = {
   EDGE_EVER_ALLOW_UNAUTHENTICATED?: string;
   /** HTTPS URL of the signed community registry. Unset disables the catalog. */
   EDGE_EVER_COMMUNITY_REGISTRY_URL?: string;
+  /** Optional dedicated origin (e.g. https://user.example.link) for public shares, sites, and forms. */
+  EDGE_EVER_PUBLIC_SHARE_ORIGIN?: string;
+  /** Set to "false" to disable creating and viewing public shares, notebook sites, and public forms. */
+  EDGE_EVER_PUBLIC_SHARING_ENABLED?: string;
+  /** Optional HTTPS URL for rendering a "Report abuse" footer link on public pages. */
+  EDGE_EVER_PUBLIC_SHARE_REPORT_URL?: string;
+  /** Optional instance-wide resource storage quota in bytes. */
+  EDGE_EVER_STORAGE_QUOTA_BYTES?: string;
+  /** Optional per-file maximum upload size in bytes. */
+  EDGE_EVER_MAX_UPLOAD_BYTES?: string;
+  /** Optional maximum number of user accounts allowed in this instance. */
+  EDGE_EVER_MAX_USERS?: string;
+  /** Set to "true" to put the instance into read-only export mode (blocks mutations, allows reads & exports). */
+  EDGE_EVER_READ_ONLY?: string;
+  /** Set to "false" to disallow configuring external S3/OSS object storage on this instance. */
+  EDGE_EVER_ALLOW_EXTERNAL_OBJECT_STORAGE?: string;
 };
 
 export type WorkerBindings = Omit<
   Bindings,
-  "storage" | "publicNetworkFetch" | "deploymentVersionCreatedAt"
+  "storage" | "publicNetworkFetch" | "connectorRegistry" | "deploymentVersionCreatedAt"
   | "enqueuePosterRender" | "connectPosterRenderEvents"
 > & CloudflareStorageBindings & {
   ASSETS: Fetcher;

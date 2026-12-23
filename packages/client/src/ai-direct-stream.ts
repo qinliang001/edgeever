@@ -2,8 +2,9 @@ import type { AiAttachmentInput, AiDirectTarget, AiPreparedGeneration, AiStreamE
 import {
   buildAiDirectProviderRequest,
   createAiGenerationStreamNormalizer,
+  describeAiProviderHttpFailure,
   extractAiDirectStreamDelta,
-  redactAiProviderError,
+  parseAiRequestHeaders,
 } from "@edgeever/shared/ai-generation";
 import { isAiTruncatedFinishReason, parseAiOutputLimitFromError } from "@edgeever/shared/ai-model-capabilities";
 import type { AiGenerationSegment } from "@edgeever/shared/ai-generation-segments";
@@ -44,7 +45,7 @@ export const streamDirectAiGeneration = async (
       await Promise.resolve(options.onOutputLimit?.(acceptedLimit)).catch(() => undefined);
       return streamDirectAiGeneration({ ...prepared, maxOutputTokens: acceptedLimit }, attachments, { ...options, retried: true });
     }
-    const message = redactAiProviderError(raw || `The AI provider responded with HTTP ${response.status}.`);
+    const message = describeAiProviderHttpFailure(response.status, raw);
     options.onEvent({ type: "error", code: "ai_generation_failed", message });
     return;
   }
@@ -187,6 +188,7 @@ export const parsePreparedAiGeneration = (value: unknown): (AiPreparedGeneration
       : [];
   }) : [];
   const budget = asRecord(record.outputBudget);
+  const requestHeaders = parseAiRequestHeaders(record.requestHeaders);
   return {
     provider: record.provider,
     baseUrl: record.baseUrl,
@@ -196,6 +198,7 @@ export const parsePreparedAiGeneration = (value: unknown): (AiPreparedGeneration
     prompt: record.prompt,
     maxOutputTokens: record.maxOutputTokens,
     resultBoundary: { start: boundary.start, end: boundary.end },
+    ...(requestHeaders ? { requestHeaders } : {}),
     ...(budget && typeof budget.mode === "string" ? {
       outputBudget: {
         mode: budget.mode as NonNullable<AiPreparedGeneration["outputBudget"]>["mode"],

@@ -1,3 +1,5 @@
+import { migratePlaintextApiTokensBatch } from "../apps/api/src/api-token-encryption.ts";
+import { backfillMemoTitleFeed } from "../apps/api/src/memo-title-backfill.ts";
 import { runOnlineTableMigration } from "../apps/api/src/table-storage-migration.ts";
 import { backfillSearchDocumentsBatch } from "../apps/api/src/memo-search-index.ts";
 import { readSharedMemoMarkdown } from "../apps/api/src/table-memo-storage.ts";
@@ -8,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { hasBootstrapCredential } from "../apps/api/src/auth-bootstrap.ts";
 import { isUnauthenticatedAccessEnabled } from "../apps/api/src/auth-state.ts";
 import { isEdgeEverAppPath } from "../apps/api/src/app-paths.ts";
+import { isDemoModeEnabled } from "../apps/api/src/demo-mode.ts";
 import { fetchEdgeEverApp } from "../apps/api/src/index.ts";
 import { isNotebookSitePagePath, renderNotebookSitePage } from "../apps/api/src/notebook-site-page.ts";
 import { isPublicMemoSharePagePath, renderPublicMemoSharePage } from "../apps/api/src/share-page.ts";
@@ -84,6 +87,7 @@ const storage = config.storageBackend === "s3"
         forcePathStyle: runtimeEnvironment.EDGE_EVER_S3_FORCE_PATH_STYLE
           ? runtimeEnvironment.EDGE_EVER_S3_FORCE_PATH_STYLE === "true"
           : undefined,
+        keyPrefix: runtimeEnvironment.EDGE_EVER_S3_KEY_PREFIX,
       })
   : createSelfHostedStorageAdapter(sqlite, resourcesDirectory);
 const env = {
@@ -113,6 +117,14 @@ const env = {
   EDGE_EVER_DEMO_MODE: runtimeEnvironment.EDGE_EVER_DEMO_MODE,
   EDGE_EVER_ALLOW_UNAUTHENTICATED: runtimeEnvironment.EDGE_EVER_ALLOW_UNAUTHENTICATED,
   EDGE_EVER_COMMUNITY_REGISTRY_URL: runtimeEnvironment.EDGE_EVER_COMMUNITY_REGISTRY_URL,
+  EDGE_EVER_PUBLIC_SHARE_ORIGIN: runtimeEnvironment.EDGE_EVER_PUBLIC_SHARE_ORIGIN,
+  EDGE_EVER_PUBLIC_SHARING_ENABLED: runtimeEnvironment.EDGE_EVER_PUBLIC_SHARING_ENABLED,
+  EDGE_EVER_PUBLIC_SHARE_REPORT_URL: runtimeEnvironment.EDGE_EVER_PUBLIC_SHARE_REPORT_URL,
+  EDGE_EVER_STORAGE_QUOTA_BYTES: runtimeEnvironment.EDGE_EVER_STORAGE_QUOTA_BYTES,
+  EDGE_EVER_MAX_UPLOAD_BYTES: runtimeEnvironment.EDGE_EVER_MAX_UPLOAD_BYTES,
+  EDGE_EVER_MAX_USERS: runtimeEnvironment.EDGE_EVER_MAX_USERS,
+  EDGE_EVER_READ_ONLY: runtimeEnvironment.EDGE_EVER_READ_ONLY,
+  EDGE_EVER_ALLOW_EXTERNAL_OBJECT_STORAGE: runtimeEnvironment.EDGE_EVER_ALLOW_EXTERNAL_OBJECT_STORAGE,
 };
 
 const executionContext = {
@@ -131,11 +143,18 @@ const server = Bun.serve({
   async fetch(request, server) {
     const pathname = new URL(request.url).pathname;
     const loadAppShell = () => serveSelfHostedStatic(new Request(new URL("/index.html", request.url)), webDirectory);
+    const demoMode = isDemoModeEnabled(env.EDGE_EVER_DEMO_MODE);
+    const sharePageOptions = {
+      demoMode,
+      publicShareOrigin: env.EDGE_EVER_PUBLIC_SHARE_ORIGIN,
+      publicSharingEnabled: env.EDGE_EVER_PUBLIC_SHARING_ENABLED?.trim().toLowerCase() !== "false",
+      reportAbuseUrl: env.EDGE_EVER_PUBLIC_SHARE_REPORT_URL,
+    };
     if (isNotebookSitePagePath(pathname)) {
-      return renderNotebookSitePage(request, storage.db, loadAppShell);
+      return renderNotebookSitePage(request, storage.db, loadAppShell, sharePageOptions);
     }
     if (isPublicMemoSharePagePath(pathname)) {
-      const page = await renderPublicMemoSharePage(request, storage.db, loadAppShell, readSharedMemoMarkdown);
+      const page = await renderPublicMemoSharePage(request, storage.db, loadAppShell, readSharedMemoMarkdown, sharePageOptions);
       if (page) return page;
     }
     if (isEdgeEverAppPath(pathname)) {
@@ -174,8 +193,12 @@ const migrateTables = () => {
   );
 };
 const backfillSearchIndex = () => {
-  searchBackfillTick = backfillSearchDocumentsBatch(storage.db).then(
-    (state) => { if (!shuttingDown && state.remaining) searchBackfillTimer = setTimeout(backfillSearchIndex, 1000); },
+  searchBackfillTick = Promise.all([
+    backfillSearchDocumentsBatch(storage.db),
+    backfillMemoTitleFeed(storage.db),
+    migratePlaintextApiTokensBatch(storage.db, env),
+  ]).then(
+    ([state, pendingTitles, pendingTokens]) => { if (!shuttingDown && (state.remaining || pendingTitles || pendingTokens)) searchBackfillTimer = setTimeout(backfillSearchIndex, 1000); },
     (error) => {
       console.warn("[self-hosted] search segmentation backfill paused", error);
       if (!shuttingDown) searchBackfillTimer = setTimeout(backfillSearchIndex, 60_000);

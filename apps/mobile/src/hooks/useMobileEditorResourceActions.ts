@@ -1,9 +1,10 @@
 import { useCallback, type MutableRefObject } from "react";
 import { Alert } from "react-native";
 import type { createMobileEdgeEverClient } from "@edgeever/client/mobile";
-import type { LocalTiptapEditorRef } from "../components/LocalTiptapEditor";
+import type { LocalTiptapEditorRef } from "../components/local-tiptap/types";
 import {
   openMobileResource,
+  openMobileResourceWithApp,
   parseMobileResourceTargetJson,
   saveMobileResourceAs,
   type MobileResourceTarget,
@@ -56,13 +57,20 @@ export const useMobileEditorResourceActions = ({
     await openMobileResource(client, target, { baseUrl: sessionBaseUrl ?? baseUrl, token }, hooks);
   }, [baseUrl, client, sessionBaseUrl, resolvedLocale, token]);
 
+  const openResourceWithApp = useCallback(async (target: MobileResourceTarget, hooks?: MobileResourceTransferHooks) => {
+    if (!client) throw new Error(getMobileCatalog(resolvedLocale).mobile.resources.attachmentUnavailable);
+    await openMobileResourceWithApp(client, target, { baseUrl: sessionBaseUrl ?? baseUrl, token }, hooks);
+  }, [baseUrl, client, sessionBaseUrl, resolvedLocale, token]);
+
   const saveResourceAs = useCallback(async (target: MobileResourceTarget, hooks?: MobileResourceTransferHooks) => {
     if (!client) throw new Error(getMobileCatalog(resolvedLocale).mobile.common.resourceUnavailable);
     const result = await saveMobileResourceAs(client, target, { baseUrl: sessionBaseUrl ?? baseUrl, token }, hooks);
-    if (result.kind === "saf") {
+    if (result.kind === "downloads" || result.kind === "saf") {
       Alert.alert(
         getMobileCatalog(resolvedLocale).mobile.common.downloaded,
-        formatMobileCopy(getMobileCatalog(resolvedLocale).mobile.common.savedFile, { filename: result.filename }),
+        formatMobileCopy(getMobileCatalog(resolvedLocale).mobile.common.savedFile, {
+          filename: result.displayPath ?? result.filename,
+        }),
       );
     }
   }, [baseUrl, client, resolvedLocale, sessionBaseUrl, token]);
@@ -91,5 +99,5 @@ export const useMobileEditorResourceActions = ({
     if (target) onSelect(target);
   }, [onSelect]);
 
-  return { deleteResource, downloadResource, loadEditorResource, renameResource, saveResourceAs, selectResource };
+  return { deleteResource, downloadResource, loadEditorResource, openResourceWithApp, renameResource, saveResourceAs, selectResource };
 };

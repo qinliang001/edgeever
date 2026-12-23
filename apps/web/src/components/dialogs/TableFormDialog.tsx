@@ -1,8 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, LoaderCircle } from "lucide-react";
+import { Checkbox } from "@/components/ui/checkbox";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { TableField, TableFormFieldSetting, TableFormSettings, TableFormUpdateInput } from "@edgeever/shared";
+import type { AuthSession, TableField, TableFormFieldSetting, TableFormSettings, TableFormUpdateInput } from "@edgeever/shared";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -81,11 +82,12 @@ export const TableFormDialog = ({
 }) => {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const demoMode = queryClient.getQueryData<AuthSession>(["auth", "session"])?.demoMode === true;
   const queryKey = ["table-form", memoId] as const;
   const formQuery = useQuery({
     queryKey,
     queryFn: () => api.getTableForm(memoId),
-    enabled: open,
+    enabled: open && !demoMode,
     retry: false,
     refetchOnWindowFocus: false,
   });
@@ -188,7 +190,7 @@ export const TableFormDialog = ({
   };
 
   useEffect(() => {
-    if (!open) {
+    if (!open || demoMode) {
       flushTextSave();
       return;
     }
@@ -217,7 +219,7 @@ export const TableFormDialog = ({
     setConfirmed(false);
     setCopied(false);
     if (!nextSaved && !formQuery.isError) persistRef.current(next);
-  }, [open, formQuery.isFetched, formQuery.isFetching, formQuery.isError, formQuery.data, formQuery.error, memoId]);
+  }, [open, demoMode, formQuery.isFetched, formQuery.isFetching, formQuery.isError, formQuery.data, formQuery.error, memoId]);
 
   useEffect(() => () => {
     if (textTimer.current === null) return;
@@ -302,7 +304,11 @@ export const TableFormDialog = ({
           <DialogTitle>{t("structuredTable.form.title")}</DialogTitle>
           <DialogDescription>{t("structuredTable.form.description")}</DialogDescription>
         </DialogHeader>
-        {!draft ? (
+        {demoMode ? (
+          <p className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs leading-5 text-slate-600" role="status">
+            {t("structuredTable.form.demoDisabled")}
+          </p>
+        ) : !draft ? (
           <div className="flex min-h-20 items-center justify-center text-slate-500" role="status">
             <LoaderCircle className="h-5 w-5 animate-spin" />
           </div>
@@ -392,22 +398,20 @@ export const TableFormDialog = ({
                 return (
                   <div key={field.id} className="flex items-center justify-between gap-3 text-xs font-normal leading-5">
                     <label className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={Boolean(setting)}
                         aria-label={field.name}
-                        onChange={(event) => toggleField(field.id, event.target.checked)}
+                        onCheckedChange={checked => toggleField(field.id, checked === true)}
                       />
                       <span>{field.name}</span>
-                      <span className="text-xs text-slate-400">{t(`structuredTable.types.${field.type}`)}</span>
+                      <span className="text-xs text-slate-400">{field.type === "datetime" ? t("calculations.datetime") : t(`structuredTable.types.${field.type}`)}</span>
                     </label>
                     <label className="flex items-center gap-2 text-xs text-slate-500">
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={Boolean(setting?.required)}
                         disabled={!setting}
                         aria-label={`${field.name} ${t("structuredTable.form.required")}`}
-                        onChange={(event) => toggleRequired(field.id, event.target.checked)}
+                        onCheckedChange={checked => toggleRequired(field.id, checked === true)}
                       />
                       {t("structuredTable.form.required")}
                     </label>
@@ -417,7 +421,7 @@ export const TableFormDialog = ({
             </div>
             {error ? <p className="text-xs leading-5 text-rose-600" role="alert">{error}</p> : null}
             {!error && saving && link ? <p className="text-xs leading-5 text-slate-500" role="status">{t("structuredTable.form.saving")}</p> : null}
-            {!error && !saving && confirmed ? <p className="text-xs leading-5 text-emerald-700" role="status">{t("structuredTable.form.saved")}</p> : null}
+            {!error && !saving && confirmed ? <p className="text-xs leading-5 text-slate-600" role="status">{t("structuredTable.form.saved")}</p> : null}
           </>
         )}
       </DialogContent>

@@ -94,6 +94,23 @@ describe("desktop repository notebook filters", () => {
       },
     });
   });
+
+  test("attaches a Chinese-segmented searchPlan when listing memos with a query", async () => {
+    await createDesktopRepository().listMemos({ q: "谷歌密码" });
+
+    expect(lastRequest).toEqual({
+      method: "memo.list",
+      params: {
+        notebookId: null,
+        q: "谷歌密码",
+        searchPlan: {
+          strictTokens: ["密码", "谷歌"],
+          relaxedGroups: [["密码"], ["谷歌"]],
+          coverageTerms: ["密码", "谷歌"],
+        },
+      },
+    });
+  });
 });
 
 describe("desktop repository memo saves", () => {
@@ -585,6 +602,76 @@ describe("desktop repository resources", () => {
     }, { bridge: { apiBaseUrl: "https://notes.example.com/", listStagedResources: async () => [{ id: "stage-1", memoId: "memo-1", name: "shot.png", type: "image/png", size: 10 }] } });
   });
 
+  test("persists the full server summary across cached loads and emits a refresh event", async () => {
+    const storageMap = new Map();
+    const previousStorage = Object.getOwnPropertyDescriptor(window, "localStorage");
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key) => storageMap.get(key) ?? null,
+        setItem: (key, value) => { storageMap.set(key, value); },
+        removeItem: (key) => { storageMap.delete(key); },
+      },
+    });
+    const serverSummary = { totalCount: 18967, totalBytes: 6028160339, imageCount: 18112, attachmentCount: 855 };
+    const refreshedDetails = [];
+    try {
+      await withSidecar({
+        "resource.list": () => ({
+          resources: [desktopResource("res-1")],
+          summary: { totalCount: 500, totalBytes: 476000000, imageCount: 442, attachmentCount: 58 },
+        }),
+        "resource.cache": () => ({ ok: true }),
+      }, async ({ stubApi }) => {
+        const previousDispatch = window.dispatchEvent;
+        window.dispatchEvent = (event) => {
+          if (event.type === "edgeever:resources-refreshed") refreshedDetails.push(event.detail);
+          return previousDispatch(event);
+        };
+        stubApi({
+          listResources: async () => ({
+            resources: [desktopResource("res-remote")],
+            summary: serverSummary,
+          }),
+        });
+        const repo = createDesktopRepository();
+        const first = await repo.listResources();
+        // Before the first remote refresh completes, only the local + staged summary is known.
+        expect(first.summary).toEqual({ totalCount: 501, totalBytes: 476000010, imageCount: 443, attachmentCount: 58 });
+        await settle();
+        expect(refreshedDetails).toHaveLength(1);
+        expect(refreshedDetails[0].summary).toEqual({
+          totalCount: 18968,
+          totalBytes: 6028160349,
+          imageCount: 18113,
+          attachmentCount: 855,
+        });
+        expect(refreshedDetails[0].resources.map((resource) => resource.url)).toEqual([
+          "edgeever-staged://stage-1",
+          "edgeever-resource://resource/res-remote",
+        ]);
+
+        // Subsequent opens reuse the persisted server summary immediately instead of reverting to local 500.
+        const second = await repo.listResources();
+        expect(second.summary).toEqual({
+          totalCount: 18968,
+          totalBytes: 6028160349,
+          imageCount: 18113,
+          attachmentCount: 855,
+        });
+        await settle();
+      }, {
+        bridge: {
+          apiBaseUrl: "https://notes.example.com/",
+          listStagedResources: async () => [{ id: "stage-1", memoId: "memo-1", name: "shot.png", type: "image/png", size: 10 }],
+        },
+      });
+    } finally {
+      if (previousStorage) Object.defineProperty(window, "localStorage", previousStorage);
+      else delete window.localStorage;
+    }
+  });
+
   test("returns the empty cache offline and fills it from the server online", async () => {
     await withSidecar({ "resource.list": () => ({ resources: [], summary: emptySummary }) }, async ({ stubApi }) => {
       stubApi({ listResources: async () => { throw new Error("must not call the server"); } });
@@ -713,6 +800,47 @@ describe("desktop repository notes", () => {
     });
   });
 
+  for (const version of [3, 4]) test(`keeps board automation outputs in the offline desktop update and its replayable row delta (v${version})`, async () => {
+    const { serializeTableDocument, parseTableDocument, updateTableCell, markdownToDoc } = await import("@edgeever/shared");
+    const { queuedTableMutation, tableSyncBase } = await import("./table-sync");
+    const tracking = version === 4 ? { trackHistory: true } : {};
+    const table = {
+      schemaVersion: version,
+      ...(version === 4 && { historyRef: 1, history: { events: [], deleted: [] } }),
+      fields: [
+        { id: "status", name: "Status", type: "select", options: ["Open", "Done"], ...tracking },
+        { id: "stamp", name: "Finished", type: "datetime", ...tracking },
+        { id: "summary", name: "Summary", type: "text" },
+      ],
+      views: [{ id: "board", name: "Board", match: "all", filters: [], sorts: [], layout: { type: "board", fieldId: "status" } }],
+      records: [{ id: "task", cells: { status: "Open", stamp: "", summary: "" } }],
+      computed: { summary: { field: "status" } },
+      rules: [{ trigger: { field: "status" }, condition: true, actions: [{ field: "stamp", value: { triggerTime: true } }] }],
+    };
+    const memo = { id: "board-note", title: "Board", revision: 2, contentHash: "base", tags: [],
+      sharedTableRevision: 1, contentMarkdown: serializeTableDocument(table), contentJson: markdownToDoc("Board") };
+    const edited = updateTableCell(table, "task", "status", "Done");
+    const input = { ...memo, contentMarkdown: serializeTableDocument(edited), tableBase: tableSyncBase(memo) };
+    await withSidecar({ "memo.update": () => ({ memo: input }) }, async ({ calls }) => {
+      await createDesktopRepository().updateMemo(memo, input);
+      const draft = calls.find(call => call.method === "memo.update").params;
+      expect(draft.tableBase).toEqual(input.tableBase);
+      const stored = parseTableDocument(draft.contentMarkdown);
+      expect(stored.rules).toEqual(table.rules);
+      expect(stored.computed).toEqual(table.computed);
+      expect(stored.records[0].cells.stamp).toMatch(/T.*Z$/);
+      const delta = await queuedTableMutation(draft, "first");
+      expect(delta.tableSchemaVersion).toBe(version);
+      if (version === 4) {
+        expect(delta.history).toEqual(edited.history);
+        expect(delta.history.events.map(event => event.source).sort()).toEqual(["automation", "user"]);
+        expect(new Set(delta.history.events.map(event => event.operationId)).size).toBe(1);
+      }
+      expect(delta.puts).toEqual(edited.records);
+      expect((await queuedTableMutation(draft, "reconnected")).mutationId).toBe(delta.mutationId);
+    }, { online: false });
+  });
+
   test("refuses to duplicate a note offline", async () => {
     await withSidecar({}, async ({ calls }) => {
       await expect(createDesktopRepository().duplicateMemo("memo-1")).rejects.toThrow("memo_duplicate_offline");
@@ -730,7 +858,6 @@ describe("desktop repository notes", () => {
 
   test("adopts the cloud copy by acknowledging the update conflict and discarding other conflicts of the note", async () => {
     await withSidecar({
-      "sync.apply": () => ({ ok: true }),
       "sync.outbox.list": () => ({ items: [
         { id: 1, kind: "memo.update", entityId: "memo-1", status: "conflict", version: 3 },
         { id: 2, kind: "memo.delete", entityId: "memo-1", status: "conflict", version: 1 },
@@ -744,9 +871,10 @@ describe("desktop repository notes", () => {
       stubApi({ getMemo: async () => ({ memo: cloud }) });
       const { memo } = await createDesktopRepository().adoptCloudMemo("memo-1");
       expect(memo.title).toBe("Cloud");
-      expect(calls.map((call) => call.method)).toEqual(["sync.apply", "sync.outbox.list", "sync.outbox.ack", "sync.outbox.discard"]);
-      expect(calls[2].params).toEqual({ id: 1, version: 3, remoteMemo: cloud });
-      expect(calls[3].params).toEqual({ id: 2 });
+      expect(calls.map((call) => call.method)).toEqual(["sync.outbox.list", "sync.outbox.ack", "sync.outbox.discard"]);
+      expect(calls[0].params.entityId).toBe("memo-1");
+      expect(calls[1].params).toEqual({ id: 1, version: 3, adoptCloud: true, expectedRowPage: null, remoteMemo: cloud });
+      expect(calls[2].params).toEqual({ id: 2 });
       expect(events).toEqual(["edgeever:sync-queue-changed"]);
     });
   });
@@ -794,5 +922,37 @@ describe("desktop repository notes", () => {
 
   test("reports a no-op sync because the desktop host synchronizes on its own", async () => {
     expect(await createDesktopRepository().sync()).toEqual({ bootstrapped: false, changed: 0 });
+  });
+
+  test("lists todo memos via the sidecar fast path and falls back cleanly on older sidecars", async () => {
+    const fastMemo = {
+      id: "memo-todo-1",
+      notebookId: "nb-1",
+      title: "Todo",
+      contentJson: { type: "doc", content: [{ type: "taskList", content: [{ type: "taskItem", attrs: { checked: false } }] }] },
+      contentMarkdown: "- [ ] Task",
+      isDeleted: false,
+      revision: 1,
+      updatedAt: "2026-12-11T00:00:00Z",
+    };
+    await withSidecar({
+      "memo.listTodoMemos": () => ({ memos: [fastMemo] }),
+    }, async ({ calls }) => {
+      const result = await createDesktopRepository().listTodoMemos();
+      expect(result.memos).toEqual([fastMemo]);
+      expect(calls).toEqual([{ method: "memo.listTodoMemos", params: {} }]);
+    });
+
+    await withSidecar({
+      "memo.listTodoMemos": () => {
+        throw new Error("Unknown sidecar method: memo.listTodoMemos");
+      },
+      "memo.list": () => ({ memos: [{ id: "memo-legacy-1" }], totalCount: 1, nextCursor: null }),
+      "memo.get": ({ memoId }) => ({ memo: { ...fastMemo, id: memoId } }),
+    }, async ({ calls }) => {
+      const result = await createDesktopRepository().listTodoMemos();
+      expect(result.memos.map((m) => m.id)).toEqual(["memo-legacy-1"]);
+      expect(calls.map((c) => c.method)).toEqual(["memo.listTodoMemos", "memo.list", "memo.get"]);
+    });
   });
 });

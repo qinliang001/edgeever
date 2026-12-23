@@ -1,5 +1,5 @@
 import type { Notebook } from "@edgeever/shared";
-import { IMPORT_DESTINATION_RESULT_KEY, type ImportFile, type ImportFormat, type ImportIssue, type ImportNotebook, type ImportNoteResult, type ImportRunResult, type ImportSummary } from "@edgeever/shared/note-import/types";
+import { importsIntoNotebook, IMPORT_DESTINATION_RESULT_KEY, type ImportFile, type ImportSourceFormat, type ImportIssue, type ImportNotebook, type ImportNoteResult, type ImportRunResult, type ImportSummary } from "@edgeever/shared/note-import/types";
 import type { ImportProgress } from "./execute";
 import type { BrowserImportReader } from "./browser-reader";
 import { api, createNoteImportClient } from "../api";
@@ -10,7 +10,7 @@ import type { SheetChange, SpreadsheetSummary } from "./spreadsheet-session";
 
 export type NoteImportSnapshot = {
   open: boolean; phase: "idle" | "scanning" | "ready" | "running" | "finished";
-  format: ImportFormat; summary?: ImportSummary & Partial<Pick<SpreadsheetSummary, "spreadsheet">>; error?: string;
+  format: ImportSourceFormat; summary?: ImportSummary & Partial<Pick<SpreadsheetSummary, "spreadsheet">> & { yuque?: import("./yuque").YuquePreview }; error?: string;
   includeUnreferencedAttachments: boolean;
   skipInvalidEvernoteAttachments: boolean;
   markdownFolderName?: string; keepMarkdownRoot?: boolean;
@@ -22,9 +22,9 @@ export type NoteImportSnapshot = {
 };
 
 export const canConfirmImportDestination = (state: NoteImportSnapshot) => {
-  if (state.format === "spreadsheet") return !state.mappingPending && state.destinationStatus === "ready" && state.destinations.some(nb => nb.id === state.parentId);
-  if (state.format !== "markdown") return true;
-  if (!state.parentId) return Boolean(state.keepMarkdownRoot);
+  if (!importsIntoNotebook(state.format)) return true;
+  if (state.mappingPending) return false;
+  if (!state.parentId) return state.format === "markdown" && Boolean(state.keepMarkdownRoot);
   return state.destinationStatus === "ready" && state.destinations.some(notebook => notebook.id === state.parentId);
 };
 
@@ -38,7 +38,7 @@ export class NoteImportController {
   private active = true;
   private generation = 0;
   private destinationRequest = 0;
-  private markdownDefaultParentId = "";
+  private defaultParentId = "";
   constructor(readonly accountId: string | null, readonly target: string, private label: () => string, private refresh: () => Promise<void>) {}
   get accountLabel() { return this.label(); }
   subscribe = (callback: () => void) => { this.listeners.add(callback); return () => { this.listeners.delete(callback); }; };
@@ -49,10 +49,10 @@ export class NoteImportController {
     for (const listener of this.listeners) listener();
   }
   activate = () => { this.active = true; };
-  open = (format?: ImportFormat, markdownDefaultParentId = "") => {
+  open = (format?: ImportSourceFormat, defaultParentId = "") => {
     if (this.snapshot.phase === "idle") {
       this.generation++;
-      this.markdownDefaultParentId = markdownDefaultParentId;
+      this.defaultParentId = defaultParentId;
     }
     this.update({
       open: true,
@@ -76,7 +76,7 @@ export class NoteImportController {
     const generation = ++this.generation;
     return () => this.active && this.snapshot.open && this.snapshot.phase === "idle" && generation === this.generation;
   };
-  setFormat = (format: ImportFormat) => {
+  setFormat = (format: ImportSourceFormat) => {
     if (this.snapshot.phase !== "idle" || this.snapshot.format === format) return;
     this.generation++;
     this.update({ format, error: undefined });
@@ -110,7 +110,13 @@ export class NoteImportController {
     const { phase, markdownFolderName, parentId } = this.snapshot;
     if (phase === "ready" && markdownFolderName) this.select(this.files, parentId, markdownFolderName, keepMarkdownRoot);
   };
-  select = (files: ImportFile[], parentId?: string, markdownFolderName?: string, keepMarkdownRoot = Boolean(markdownFolderName)) => {
+  toggleYuqueSheet = (path: string) => {
+    const { phase, summary, parentId } = this.snapshot;
+    if (phase !== "ready" || !summary?.yuque) return;
+    const selected = summary.yuque.sheets.filter(sheet => sheet.path === path ? !sheet.selected : sheet.selected);
+    this.select(this.files, parentId, undefined, false, selected.map(sheet => sheet.path));
+  };
+  select = (files: ImportFile[], parentId?: string, markdownFolderName?: string, keepMarkdownRoot = Boolean(markdownFolderName), selectedSheets?: string[]) => {
     if (!files.length || this.snapshot.phase === "running" || this.snapshot.phase === "scanning") return;
     const generation = ++this.generation;
     const markdown = this.snapshot.format === "markdown";
@@ -121,6 +127,7 @@ export class NoteImportController {
     if (markdown) files = files.map(file => ({ ...file, expandArchive: false }));
     this.files = files;
     const options = {
+      selectedSheets,
       includeUnreferencedAttachments: this.snapshot.includeUnreferencedAttachments,
       skipInvalidEvernoteAttachments: this.snapshot.skipInvalidEvernoteAttachments,
       ...(markdown && keepMarkdownRoot ? { markdownRootName: markdownFolderName } : {}),
@@ -128,7 +135,7 @@ export class NoteImportController {
     const isCurrent = () => this.active && generation === this.generation;
     this.update({
       phase: "scanning", mappingPending: false, error: undefined, summary: undefined, folders: [], issues: [], results: [], outcome: undefined, scanningPath: "",
-      parentId: parentId ?? (markdown || this.snapshot.format === "spreadsheet" ? this.markdownDefaultParentId : ""),
+      parentId: parentId ?? (importsIntoNotebook(this.snapshot.format) ? this.defaultParentId : ""),
       markdownFolderName: markdown ? markdownFolderName : undefined, keepMarkdownRoot: markdown && keepMarkdownRoot,
     });
     this.work = (async () => {
@@ -200,7 +207,7 @@ export class NoteImportController {
       } catch (error) {
         const code = typeof error === "object" && error && "status" in error && error.status === 404 && !this.snapshot.progress ? "unsupportedImportServer" : error instanceof Error ? error.message : String(error);
         if (!isCurrent()) return;
-        if (code === "missingParent" && (reader.format === "markdown" || reader.format === "spreadsheet")) {
+        if (code === "missingParent" && importsIntoNotebook(reader.format)) {
           const boundDestination = await reader.index.get("folderResult", IMPORT_DESTINATION_RESULT_KEY);
           if (!isCurrent()) return;
           if (!boundDestination) {
@@ -239,11 +246,14 @@ export class NoteImportController {
     });
   };
   restart = async () => {
-    await this.work;
-    await this.reader?.close(); this.reader = undefined;
-    this.generation++;
+    if (this.snapshot.phase !== "finished") return;
+    const reader = this.reader;
+    this.reader = undefined;
+    const generation = ++this.generation;
     this.files = [];
     this.update({ phase: "idle", open: true, skipInvalidEvernoteAttachments: true, summary: undefined, error: undefined, outcome: undefined, progress: undefined, results: [], issues: [], folders: [], parentId: "" });
+    try { await reader?.close(); }
+    catch (error) { if (generation === this.generation) this.update({ error: String(error) }); }
   };
   dispose = () => {
     this.files = [];

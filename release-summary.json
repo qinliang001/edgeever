@@ -1,32 +1,52 @@
 {
-  "version": "2.40.0",
+  "version": "2.73.0",
   "changes": {
     "en-US": [
-      "Added resumable 5 MB multipart uploads for large attachments with server-side upload status queries, persistent desktop staged upload recovery, and byte-level progress and server completion confirmation in the desktop sync bar and details dialog.",
-      "Improved mobile attachment downloads and sharing with live progress, cancellation, a 500 MB local LRU cache with a Settings clear action, user-friendly error messages instead of raw native exceptions, and expanded media and document MIME mappings.",
-      "Streamlined the \"Import from other apps\" dialog with a \"Local files\" group, added Markdown and spreadsheet source icons, clarified that each imported worksheet creates a table note, and skipped invalid attachments by default during imports.",
-      "Fixed Evernote import failing to recognize legacy -en-codeblock markers from older Evernote clients so code blocks import as fenced blocks instead of plain paragraphs. Thanks to @jayhemnani9910 (#969).",
-      "Prewarmed and periodically refreshed the cached plugin marketplace catalog for faster loading, and added automatic licenseSpdx and sourceRevision detection during community plugin submission prechecks.",
-      "Widened spacing and the hover trigger area on the collapsed note outline rail on Web and desktop for easier navigation and expansion.",
-      "Fixed the note editor keeping temporary local upload previews visible when remote image loading fails."
+      "Add Yuque .lakebook knowledge base import on Web and Desktop, preserving notebook hierarchy, embedded tables, internal links, and bundled attachments, with opt-in value import for standalone sheets as structured tables. Thanks to @sivdead (#1209).",
+      "Add a Save Bookmark mode to the Web Clipper toolbar to save the active tab's title and URL with web-clip and bookmark tags, with an option to set it as the default action. Thanks to @sivdead (#1208).",
+      "Add a manual Clip from Clipboard entry and opt-in foreground URL detection on Android, making it easy to clip links or text copied from apps that do not support the system share sheet.",
+      "Add progress reporting API, command loading states, structured plugin logs, and declarative setting groups with field icons to the plugin system; fix the sidebar selection token and add sidebar text and activity bar color tokens to the theme API.",
+      "Improve local ACP agent handshake resilience on Desktop and clarify the active plugin AI runtime mode in plugin settings.",
+      "Update EdgeEver AI Memory in the official plugin marketplace to v0.2.2.",
+      "Encrypt stored API and MCP token values at rest on the server (requires database migration 0125).",
+      "Add general server instance policy hooks supporting custom share origins, quota limits, read-only mode, and S3 storage keyPrefix.",
+      "Fix Desktop sidecar RPC calls failing after locally created notes or notebooks are remapped from temporary IDs to synced server IDs.",
+      "Fix non-demo instances automatically selecting the demo notebook on startup."
     ],
     "zh-CN": [
-      "大附件上传支持 5 MB 分片断点续传，服务端新增上传状态查询，桌面端托管暂存大文件并在同步栏与详情弹窗中展示字节级续传进度与完成确认反馈。",
-      "移动端附件下载与分享新增实时进度、取消操作、500 MB 本地 LRU 缓存复用及设置页缓存清理入口，同时屏蔽底层异常原文并补全常见音视频与办公文档 MIME 映射。",
-      "优化「从其他应用导入」界面与本地文件分组展示，新增 Markdown 与电子表格文件图标，明确电子表格按工作表生成多维表格笔记的提示，并在导入时默认跳过无效附件以减少中断。",
-      "修复印象笔记导入无法识别旧版客户端单短横线代码块标记（-en-codeblock）导致代码块退化为普通段落的问题。感谢 @jayhemnani9910（#969）。",
-      "优化插件市场加载体验，启动时预热本地缓存目录并定期后台刷新；社区插件提交预检支持自动填充许可证 SPDX 标识与源码提交哈希。",
-      "优化 Web 与桌面端折叠状态下的笔记目录导轨间距并加宽悬停触发区域，提升浏览与展开手感。",
-      "修复编辑器图片远端加载失败时未及时释放本地临时上传预览的问题。"
+      "Web 与桌面端新增语雀 .lakebook 知识库导入，支持按目录结构导入文档、内嵌表格、同库链接与包内附件，并支持勾选独立工作表按值导入为多维表格。感谢 @sivdead（#1209）。",
+      "浏览器剪藏扩展工具栏新增「保存书签」模式，一键仅保存当前网页标题与链接（默认附带 web-clip 与 bookmark 标签），并可在设置中设为默认保存方式。感谢 @sivdead（#1208）。",
+      "Android 端新增「从剪贴板剪藏」手动入口及可选的前台链接检测提示，方便从不支持系统分享菜单的应用中识别链接或文本并剪藏为笔记。",
+      "插件系统新增进度条 API、命令执行加载态、结构化插件日志面板以及声明式设置分组与字段图标；主题 API 修复侧边栏选中态 token 并补充侧边栏文字与活动栏配色 token。",
+      "提升桌面端本地 ACP Agent 握手容错能力，并在插件设置中明确展示当前插件 AI 运行模式说明。",
+      "官方插件市场中的「EdgeEver AI 记忆」插件更新至 v0.2.2。",
+      "服务端现支持对已存储的 API / MCP 访问令牌进行静态加密保护（需先应用数据库迁移 0125）。",
+      "服务端新增通用实例策略钩子，支持配置分享站点 Origin、配额限制、只读模式与 S3 存储 keyPrefix。",
+      "修复桌面端离线创建的笔记或笔记本在同步映射为正式 ID 后，Sidecar RPC 仍使用旧临时 ID 导致操作失败的问题。",
+      "修复非 Demo 实例启动时自动选中示例笔记本的问题。"
     ],
     "ja": [
-      "大容量添付ファイルの 5 MB 分割レジュームアップロードに対応し、サーバー側のアップロード状態照会とデスクトップ版でのバイト単位の進捗・完了確認表示を追加しました。",
-      "モバイル版の添付ファイルダウンロード・共有にリアルタイム進捗表示、キャンセル機能、500 MB のローカル LRU キャッシュと設定画面からのキャッシュ削除を追加し、エラー表示と MIME マッピングを改善しました。",
-      "「他のアプリからインポート」画面を整理して「ローカルファイル」グループや Markdown・スプレッドシートのアイコンを追加し、ワークシートごとにテーブルノートを作成する説明を明確化するとともに、無効な添付ファイルを既定でスキップするようにしました。",
-      "旧バージョンの Evernote クライアントのコードブロック表記（-en-codeblock）をインポート時に正しくコードブロックとして認識するよう修正しました（@jayhemnani9910、#969）。",
-      "プラグインマーケットプレイスのカタログキャッシュを事前読み込み・定期更新して表示を高速化し、コミュニティプラグイン申請時の事前チェックでライセンス SPDX とソースリビジョンを自動補完するようにしました。",
-      "Web・デスクトップ版で折りたたみ時のノート目次レールの間隔とホバー判定領域を広げ、操作性を改善しました。",
-      "エディターでリモート画像の読み込みに失敗した際、一時的なアップロードプレビューが解除されない問題を修正しました。"
+      "Web とデスクトップで Yuque（.lakebook）ナレッジベースのインポートに対応し、ディレクトリ構造、埋め込み表、内部リンク、添付ファイルを保持したまま取り込めるようにしました。独立したシートは値のみを選択して構造化テーブルとして取り込めます（@sivdead、#1209）。",
+      "Web Clipper のツールバーに「ブックマークを保存」モードを追加し、現在のページのタイトルと URL のみを web-clip・bookmark タグ付きで素早く保存できるようにしました。設定からデフォルト動作にも指定できます（@sivdead、#1208）。",
+      "Android 版に「クリップボードからクリップ」手動入口とオプトインのフォアグラウンド URL 検出を追加し、共有メニュー非対応アプリからコピーしたリンクやテキストも簡単にノート化できるようにしました。",
+      "プラグインシステムに進捗 API、コマンド読み込み状態、構造化ログ表示、宣言的な設定グループとフィールドアイコンを追加しました。テーマ API ではサイドバー選択トークンを修正し、サイドバーテキストとアクティビティバーのカラートークンを追加しました。",
+      "デスクトップ版のローカル ACP エージェントのハンドシェイク安定性を改善し、プラグイン設定で現在のプラグイン AI 実行モードを分かりやすく表示するようにしました。",
+      "公式プラグインマーケットプレイスの「EdgeEver AI Memory」を v0.2.2 に更新しました。",
+      "サーバー側に保存される API / MCP アクセストークンの保存時暗号化に対応しました（データベースマイグレーション 0125 の適用が必要です）。",
+      "サーバーに汎用インスタンスポリシーフックを追加し、共有オリジン、クォータ制限、読み取り専用モード、S3 keyPrefix の設定に対応しました。",
+      "デスクトップ版でオフライン作成したノートやノートブックが同期後に正式 ID へ再マップされた際、Sidecar RPC が古い一時 ID を参照して失敗する問題を修正しました。",
+      "非デモインスタンスの起動時にデモ用ノートブックが自動選択される問題を修正しました。"
+    ]
+  },
+  "appStoreChanges": {
+    "en-US": [
+      "Fix non-demo instances automatically selecting the demo notebook on startup, and sync updated localizations and server security improvements."
+    ],
+    "zh-CN": [
+      "修复非演示实例启动时自动选中示例笔记本的问题，并同步最新多语言文案与服务端安全更新。"
+    ],
+    "ja": [
+      "非デモインスタンスの起動時にデモ用ノートブックが自動選択される問題を修正し、最新の多言語リソースとサーバーセキュリティ改善を同期しました。"
     ]
   }
 }

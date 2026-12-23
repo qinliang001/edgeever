@@ -22,6 +22,7 @@ export type Notebook = {
   isBold?: boolean;
   iconInverted?: boolean;
   rowInverted?: boolean;
+  hiddenFromAllNotes?: boolean;
   sortOrder: number;
   memoCount: number;
   lastMemoUpdatedAt: string | null;
@@ -30,6 +31,8 @@ export type Notebook = {
 };
 
 export type MemoSummary = {
+  rowPage?: { tableId: string; recordId: string };
+  rowSource?: { id: string; title: string | null };
   id: string;
   notebookId: string;
   title: string | null;
@@ -43,6 +46,7 @@ export type MemoSummary = {
   whiteboard?: boolean;
   videoNote?: boolean;
   tags: string[];
+  connectorProviders?: string[];
   isPinned: boolean;
   isArchived: boolean;
   isDeleted: boolean;
@@ -220,6 +224,7 @@ export type AiProviderConfig = {
   hasApiKey: boolean;
   models: AiModelConfig[];
   credentialsUnavailable?: boolean;
+  customHeaderNames?: string[];
 };
 
 export type AiSettings = {
@@ -227,6 +232,7 @@ export type AiSettings = {
   defaultModelId: string | null;
   encryptionConfigured: boolean;
   readOnly: boolean;
+  customRequestHeadersSupported?: boolean;
 };
 
 export type AiTranscriptionModel = {
@@ -442,6 +448,10 @@ export type SharedWithMeOwner = {
   id: string;
   username: string;
   displayName: string | null;
+};
+
+export type SharedWithMeSummary = {
+  hasShared: boolean;
 };
 
 export type SharedWithMeNotebook = {
